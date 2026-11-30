@@ -941,11 +941,14 @@ def process_b4_features(DATA_DIR, target_date):
     master_b4['B4_借券賣出動態'] = master_b4.apply(get_sbl_tag, axis=1)
     master_b4['B4_融券動態'] = master_b4.apply(get_short_tag, axis=1)
     
-    master_b4['B4_軋空_融資大減'] = (master_b4.get('B4_融資_5日增減(張)', 0) <= -1000).map({True: '✔️', False: ''})
-    master_b4['B4_軋空_借券回補'] = (master_b4.get('B4_借券賣出_5日增減(萬)', 0) <= -1000).map({True: '✔️', False: ''})
-    master_b4['B4_軋空_融券大增'] = (master_b4.get('B4_融券_5日增減(張)', 0) >= 500).map({True: '✔️', False: ''})
-    master_b4['B4_套牢_融資大增'] = (master_b4.get('B4_融資_5日增減(張)', 0) >= 1000).map({True: '✔️', False: ''})
-    master_b4['B4_套牢_借券大增'] = (master_b4.get('B4_借券賣出_5日增減(萬)', 0) >= 1000).map({True: '✔️', False: ''})
+    def _s_or_default(df, col, default=0):
+        return df[col] if col in df.columns else pd.Series(default, index=df.index)
+
+    master_b4['B4_軋空_融資大減'] = (_s_or_default(master_b4, 'B4_融資_5日增減(張)') <= -1000).map({True: '✔️', False: ''})
+    master_b4['B4_軋空_借券回補'] = (_s_or_default(master_b4, 'B4_借券賣出_5日增減(萬)') <= -1000).map({True: '✔️', False: ''})
+    master_b4['B4_軋空_融券大增'] = (_s_or_default(master_b4, 'B4_融券_5日增減(張)') >= 500).map({True: '✔️', False: ''})
+    master_b4['B4_套牢_融資大增'] = (_s_or_default(master_b4, 'B4_融資_5日增減(張)') >= 1000).map({True: '✔️', False: ''})
+    master_b4['B4_套牢_借券大增'] = (_s_or_default(master_b4, 'B4_借券賣出_5日增減(萬)') >= 1000).map({True: '✔️', False: ''})
 
     return master_b4
 
@@ -1429,18 +1432,23 @@ def process_b5_features(DATA_DIR):
     master_b5 = dfs[0]
     for df in dfs[1:]: master_b5 = pd.merge(master_b5, df, on='stock_code', how='outer')
         
-    cond_1k_resonance = (master_b5.get('B5_1千_6週增減(%)', -1) > 0) & (master_b5.get('B5_1千_當週增減(%)', 0) > 0)
-    cond_400_resonance = (master_b5.get('B5_400_6週增減(%)', -1) > 0) & (master_b5.get('B5_400_當週增減(%)', 0) > 0)
-    master_b5['B5_大戶共振_雙增'] = (cond_1k_resonance & cond_400_resonance).map({True: '✔️', False: ''})
+    s_1k_6w = master_b5['B5_1千_6週增減(%)'] if 'B5_1千_6週增減(%)' in master_b5.columns else pd.Series(-1, index=master_b5.index)
+    s_1k_1w = master_b5['B5_1千_當週增減(%)'] if 'B5_1千_當週增減(%)' in master_b5.columns else pd.Series(0, index=master_b5.index)
+    s_400_6w = master_b5['B5_400_6週增減(%)'] if 'B5_400_6週增減(%)' in master_b5.columns else pd.Series(-1, index=master_b5.index)
+    s_400_1w = master_b5['B5_400_當週增減(%)'] if 'B5_400_當週增減(%)' in master_b5.columns else pd.Series(0, index=master_b5.index)
+    master_b5['B5_大戶共振_雙增'] = np.where((s_1k_6w > 0) & (s_1k_1w > 0) & (s_400_6w > 0) & (s_400_1w > 0), '✔️', '')
     
     return master_b5
 # ==========================================
 # 模組五：大一統合併與終極精算
 # ==========================================
 def run_master_pipeline():
-    # 💡 修改這裡：將 OUTPUT_DIR 直接指向 "./data"，算完直接給前台吃，再也不用手動搬運！
-    DATA_DIR, OUTPUT_DIR = "./data", "./data"
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(BASE_DIR)
+    DATA_DIR = os.path.join(BASE_DIR, "data")
+    OUTPUT_DIR = DATA_DIR
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    print(f"📂 鎖定工作目錄：{BASE_DIR}")
     
     # 1. 抓取 B0 基準日期
     df_b0, target_date = process_b0_features(DATA_DIR, OUTPUT_DIR)
@@ -1615,21 +1623,37 @@ def run_master_pipeline():
     float_cols = df_master.select_dtypes(include=['float32', 'float64']).columns
     df_master[float_cols] = df_master[float_cols].round(2)
 
-    # 💾 2. 輸出給 Streamlit / Excel 看的標準版 (帶 BOM)
-    df_master.to_parquet(out_parquet, index=False)
+    # 💾 2. 先輸出 CSV 與 NBLM 專用 TXT（確保不受 Parquet 型別錯誤影響）
     df_master.to_csv(out_csv, index=False, encoding='utf-8-sig')
-    
-    # 🤖 3. 輸出給 AI (NotebookLM) 專用大表 (自動剔除 100% 全空欄位如 180/240日 + 去除尾數 .0 省字元)
+
+    # 🤖 3. 輸出給 AI (NotebookLM) 專用大表
     df_ai = df_master.dropna(axis=1, how='all').copy()
     for col in df_ai.select_dtypes(include=['float32', 'float64']).columns:
         df_ai[col] = df_ai[col].map(lambda x: "" if pd.isna(x) else ("0" if x == 0 else f"{x:.2f}".rstrip('0').rstrip('.')))
     df_ai.to_csv(out_ai_txt, index=False, encoding='utf-8')
 
+    # 💾 4. 輸出 Parquet（若個別欄位型別混雜則自動轉字串保護，避免報錯中斷）
+    try:
+        df_master.to_parquet(out_parquet, index=False)
+    except Exception as e:
+        print(f"⚠️ Parquet 直接存檔失敗 ({e})，改以安全轉型後重存...")
+        df_safe = df_master.copy()
+        for col in df_safe.select_dtypes(include=['object']).columns:
+            df_safe[col] = df_safe[col].astype(str)
+        df_safe.to_parquet(out_parquet, index=False)
+
     print(f"\n🎉 完美大一統 B0~B7 ETL 執行完畢！")
-    print(f"📁 檔案已直接存至前台會讀取的：\n  - {out_parquet}\n  - {out_csv}\n  - {out_ai_txt} (🤖 AI NBLM 專用檔)")
+    print(f"📁 檔案已存至：\n  - {out_parquet}\n  - {out_csv}\n  - {out_ai_txt} (🤖 AI NBLM 專用檔)")
 
 # ==========================================
-# 程式執行入口 (最底下保持這樣乾乾淨淨即可)
+# 程式執行入口 (含錯誤捕捉與防閃退暫停)
 # ==========================================
 if __name__ == "__main__":
-    run_master_pipeline()
+    import traceback
+    try:
+        run_master_pipeline()
+    except Exception:
+        print("\n❌ 執行過程發生錯誤：")
+        traceback.print_exc()
+    finally:
+        input("\n✅ 執行結束，請按 Enter 鍵關閉視窗...")
