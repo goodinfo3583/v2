@@ -1,4 +1,4 @@
-# master_etl_pipeline.py (B0-B7 完全體版 - 排名動態追蹤升級)
+# master_etl_pipeline.py (B0-B7 完全體版 - 排名動態追蹤 + B1新鮮度三重防呆)
 import pandas as pd
 import numpy as np
 import os
@@ -31,6 +31,28 @@ def fetch_github_json_all():
                     json_dfs[d] = df[['stock_code', f'B1_{d}日△Change', f'B1_{d}日排名']]
         except Exception: pass
     return json_dfs
+
+# 🛡️ 新增：檢查 GitHub B1 遠端最後更新時間
+def check_github_b1_commit_date(target_date):
+    """查詢 GitHub docs/data 最後一次 Commit 的台灣時間，檢驗是否早於 target_date"""
+    url = "https://api.github.com/repos/goodinfo3583/DDong_tw-institutional-stocker/commits?path=docs/data&per_page=1"
+    try:
+        res = requests.get(url, timeout=8, headers={"Accept": "application/vnd.github.v3+json"})
+        if res.status_code == 200:
+            data = res.json()
+            if data and isinstance(data, list):
+                utc_str = data[0]['commit']['committer']['date']  # 例如 "2026-11-27T11:30:00Z"
+                utc_dt = datetime.datetime.strptime(utc_str, "%Y-%m-%dT%H:%M:%SZ")
+                tw_dt = utc_dt + datetime.timedelta(hours=8)
+                tw_date_str = tw_dt.strftime("%Y%m%d")
+                tw_full_str = tw_dt.strftime("%Y-%m-%d %H:%M")
+                if tw_date_str < target_date:
+                    return f"⚠️ [GitHub 遠端尚未更新] 最後更新為 {tw_full_str} (台灣時間)，早於基準日 {target_date}！"
+                return f"✅ GitHub 遠端最後更新時間：{tw_full_str} (已對齊 {target_date})"
+    except Exception:
+        pass
+    return "ℹ️ 無法取得 GitHub Commit 時間（改由下方重複率檢核把關）"
+
 # ==========================================
 # 模組零：B00 大盤指數、資券與期權宏觀趨勢 (每日往前累積時間序列版)
 # ==========================================
@@ -316,6 +338,7 @@ def process_b00_macro_features(DATA_DIR, OUTPUT_DIR, target_date):
     
     print(f" └─ 🏆 已更新累積宏觀歷史表 ({len(df_macro_hist)} 日): {hist_csv_path} 與 {out_macro_dated}")
     return macro_info
+
 # ==========================================
 # 模組一：B0 價格與量能運算 (負責定錨日期)
 # ==========================================
@@ -408,13 +431,11 @@ def process_b0_features(DATA_DIR, OUTPUT_DIR):
     v = (m5 > 0) & (m10 > 0) & (m20 > 0)
     df_today['資金延續趨勢'] = np.select([v & (m5 > m10) & (m10 > m20), v & (t_amt > m5) & (m5 <= m10), v & (m5 < m10) & (m10 < m20), v], ["🔥 資金湧入", "⚡ 單日點火", "💧 資金退潮", "⚖️ 震盪換手"], default="⚪ 資料不足")
 
-    # 👇👇👇 請在這裡加入以下這段，補回前端需要的檔案 👇👇👇
     lite_history = combined_df[['stock_code', 'trade_date', '漲跌幅']].copy()
     lite_history = lite_history.rename(columns={'stock_code': '統一代號', 'trade_date': '標準日期'})
     lite_history.to_parquet(os.path.join(OUTPUT_DIR, "B0_lite_history.parquet"), index=False)
     lite_history.to_csv(os.path.join(OUTPUT_DIR, "B0_lite_history.csv"), index=False, encoding='utf-8-sig')
     print(" └─ 🏆 已同步產出前端專用的 B0_lite_history 檔案")
-    # 👆👆👆 加入到這裡為止 👆👆👆
     
     base_cols = ['stock_code', 'stock_name', 'trade_date', '成交', '漲跌幅', 'PER', 'PBR', '成交張數_num', '今日成交額(萬)', '成交金額日變化率(%)', 'B0_量價狀態', 'B0_特殊型態', '資金延續趨勢']
     dynamic_cols = []
@@ -427,7 +448,14 @@ def process_b0_features(DATA_DIR, OUTPUT_DIR):
 # ==========================================
 def process_b1_features(DATA_DIR, target_date):
     print(f"▶️ [2/5] 開始處理 B1 法人軌跡與籌碼結構 (對齊基準日: {target_date})...")
-    
+    b1_alerts = []
+
+    # 🛡️ 防線 1：直接檢查 GitHub 遠端 Commit 時間
+    gh_status = check_github_b1_commit_date(target_date)
+    print(f" └─ {gh_status}")
+    if gh_status.startswith("⚠️"):
+        b1_alerts.append(gh_status)
+
     def get_aligned_history(files):
         valid = sorted([f for f in files if extract_date_from_name(f) <= target_date], key=extract_date_from_name, reverse=True)
         if not valid or extract_date_from_name(valid[0]) != target_date:
@@ -437,6 +465,12 @@ def process_b1_features(DATA_DIR, target_date):
     f_up_history = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*JSON_History.csv")))
     f_down_history = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*Down_History.csv")))
     f_foreign_ratio = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.parquet")) + glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.csv")))
+
+    # 🛡️ 防線 2A：檢查本地 JSON_History / Down_History 是否缺檔（防 11/25 慘案）
+    if not f_up_history:
+        b1_alerts.append(f"❌ [本地缺檔] 找不到 {target_date} 的 *JSON_History.csv，正向持股與軌跡動態將缺失！")
+    if not f_down_history:
+        b1_alerts.append(f"❌ [本地缺檔] 找不到 {target_date} 的 *Down_History.csv，衰退持股與負向區塊將缺失！")
     
     df_up, df_down, df_fi, d_cols = pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), []
     
@@ -508,7 +542,7 @@ def process_b1_features(DATA_DIR, target_date):
         except Exception: pass
 
     dfs = [df for df in [df_up, df_down, df_fi] if not df.empty]
-    if not dfs: return None
+    if not dfs: return None, b1_alerts  # 🛡️ 同步回傳 b1_alerts
     master_b1 = dfs[0]
     for df in dfs[1:]: master_b1 = pd.merge(master_b1, df, on='stock_code', how='outer')
 
@@ -535,6 +569,9 @@ def process_b1_features(DATA_DIR, target_date):
             )
 
     json_dfs = fetch_github_json_all()
+    if not json_dfs:  # 🛡️ 額外防護：若網路中斷抓不到 GitHub JSON
+        b1_alerts.append("❌ [GitHub 抓取失敗] 無法連線取得 5/20/60/120 日法人變動榜單 JSON！")
+
     for d in [5, 20, 60, 120]:
         if d in json_dfs and not json_dfs[d].empty: master_b1 = pd.merge(master_b1, json_dfs[d], on='stock_code', how='left')
         else: master_b1[f'B1_{d}日△Change'] = master_b1[f'B1_{d}日排名'] = np.nan
@@ -655,13 +692,58 @@ def process_b1_features(DATA_DIR, target_date):
             return b1_trend
         return f"{base_tag} | {b1_trend}"
 
+    # ======================== 上文（保留不動） ========================
     master_b1['B1_法人軌跡動態'] = master_b1.apply(evaluate_b1_full_dynamics, axis=1)
+
+    # ======================== 替換區塊開始 ========================
+    # 🛡️ 防線 2B：分別檢查【正向 JSON_History】與【衰退 Down_History】是否與前一日重複
+    pos_info, dn_info = "無前日對照", "無前日對照"
+
+    # (1) 正向榜獨立檢核：直接比對今日 B1_正向_法人持股(%) vs 昨日 持股%_1
+    if 'B1_正向_法人持股(%)' in master_b1.columns and '持股%_1' in master_b1.columns:
+        pos_t0 = pd.to_numeric(master_b1['B1_正向_法人持股(%)'], errors='coerce')
+        pos_t1 = pd.to_numeric(master_b1['持股%_1'], errors='coerce')
+        pos_valid = pos_t0.notna() & pos_t1.notna()
+        if pos_valid.sum() >= 20:
+            pos_same_ratio = ((pos_t0[pos_valid] - pos_t1[pos_valid]).abs() < 1e-6).mean() * 100
+            pos_info = f"{pos_same_ratio:.1f}% ({pos_valid.sum()}檔)"
+            if pos_same_ratio >= 90.0:
+                b1_alerts.append(
+                    f"❌ [正向 B1 舊資料重複] *JSON_History.csv 重疊 {pos_valid.sum()} 檔中有 {pos_same_ratio:.1f}% 與前一日完全相同，正向檔抓到昨日舊資料！"
+                )
+
+    # (2) 衰退榜獨立檢核：直接比對今日 B1_衰退_法人持股(%) vs 昨日 B1_衰退_法人持股(%)_T1
+    if 'B1_衰退_法人持股(%)' in master_b1.columns and 'B1_衰退_法人持股(%)_T1' in master_b1.columns:
+        dn_t0 = pd.to_numeric(master_b1['B1_衰退_法人持股(%)'], errors='coerce')
+        dn_t1 = pd.to_numeric(master_b1['B1_衰退_法人持股(%)_T1'], errors='coerce')
+        dn_valid = dn_t0.notna() & dn_t1.notna()
+        if dn_valid.sum() >= 20:
+            dn_same_ratio = ((dn_t0[dn_valid] - dn_t1[dn_valid]).abs() < 1e-6).mean() * 100
+            dn_info = f"{dn_same_ratio:.1f}% ({dn_valid.sum()}檔)"
+            if dn_same_ratio >= 90.0:
+                b1_alerts.append(
+                    f"❌ [衰退 B1 舊資料重複] *Down_History.csv 重疊 {dn_valid.sum()} 檔中有 {dn_same_ratio:.1f}% 與前一日完全相同，衰退檔抓到昨日舊資料！"
+                )
+
+    print(f" └─ 🔍 本地歷史前日重複率：正向 {pos_info} ｜ 衰退 {dn_info}")
+    # ======================== 替換區塊結束 ========================
+
+    # 🛡️ 防線 3：檢查 GitHub 5日榜單排名是否與前一日完全停滯（防 11/25 與 11/30）
+    if 'B1_5日排名' in master_b1.columns and 'B1_5日△排名' in master_b1.columns:
+        ranked_5d = master_b1[master_b1['B1_5日排名'].notna()]
+        if len(ranked_5d) >= 20:
+            zero_rank_ratio = (ranked_5d['B1_5日△排名'] == '➖ 0').mean() * 100
+            if zero_rank_ratio >= 90.0:
+                b1_alerts.append(
+                    f"❌ [GitHub 榜單未更新] B1_5日榜單 {len(ranked_5d)} 檔中有 {zero_rank_ratio:.1f}% 排名變化全為「➖ 0」，GitHub 後台尚未更新！"
+                )
 
     # 清除 30 天的過程欄位，保持 master_features 乾淨
     sec_drop = [f'區塊_{i}' for i in range(1, 30)]
     cols_drop = [c for c in d_cols if c != 'B1_正向_法人持股(%)'] + sec_drop + ['B1_衰退_法人持股(%)_T1', 'B1_總法人持股(%)_T1', 'B1_外資持股(%)_T1']
     master_b1.drop(columns=[c for c in cols_drop if c in master_b1.columns], inplace=True)
-    return master_b1
+    return master_b1, b1_alerts  # 🛡️ 同步回傳 b1_alerts
+
 # ==========================================
 # 模組三：B2/B3 法人佔比與連續買賣運算 (嚴格對齊時間)
 # ==========================================
@@ -964,7 +1046,6 @@ def process_b6_features(DATA_DIR, target_date):
     df_blocks = []
     for f in valid_files:
         df = pd.DataFrame()
-        # 強大標頭尋找器 (兼容上市與上櫃)
         for enc in ['utf-8-sig', 'cp950', 'big5', 'utf-8']:
             try:
                 with open(f, 'r', encoding=enc) as file:
@@ -979,7 +1060,6 @@ def process_b6_features(DATA_DIR, target_date):
             except Exception: continue
         if df.empty: continue
 
-        # 欄位正規化與清理
         df.columns = [str(c).replace(" ", "").replace("\n", "").replace("\ufeff", "").strip() for c in df.columns]
         col_code = next((c for c in df.columns if '代號' in c or '證券代號' in c), None)
         col_price = next((c for c in df.columns if '價' in c), None)
@@ -999,7 +1079,6 @@ def process_b6_features(DATA_DIR, target_date):
 
     if not df_blocks: return None
 
-    # 合併並針對同一檔股票多筆鉅額交易做 GroupBy
     df_block = pd.concat(df_blocks, ignore_index=True)
     grouped = df_block.groupby('stock_code').agg({
         '交易別': lambda x: '、'.join(sorted(set([str(i) for i in x.dropna() if str(i).strip() != '-']))),
@@ -1008,15 +1087,11 @@ def process_b6_features(DATA_DIR, target_date):
         '成交金額': 'sum'
     }).reset_index()
 
-    # 產出 B6 專屬欄位
     grouped['B6_鉅額交易別'] = grouped['交易別']
     grouped['B6_鉅額成交價區間'] = grouped['成交價']
     grouped['B6_鉅額成交張數'] = (grouped['成交股數'] / 1000).astype(int)
-    
-    # 👇 這裡將除數改為 10000，並把欄位名稱改為 (萬) 👇
     grouped['B6_鉅額總額(萬)'] = (grouped['成交金額'] / 10000).round(2)
     
-    # 👇 return 的欄位名稱也要記得同步修改 👇
     return grouped[['stock_code', 'B6_鉅額交易別', 'B6_鉅額成交價區間', 'B6_鉅額成交張數', 'B6_鉅額總額(萬)']]
 
 # ==========================================
@@ -1058,7 +1133,6 @@ def process_b7_features(DATA_DIR):
         
     master_df = pd.concat(df_list, ignore_index=True)
     
-    # 尋找關鍵欄位
     c_code = next((c for c in master_df.columns if "代號" in c), None)
     c_month = next((c for c in master_df.columns if "持股資料月份" in c), None)
     c_hold = next((c for c in master_df.columns if "全體董監持股(%)" in c), None)
@@ -1079,11 +1153,9 @@ def process_b7_features(DATA_DIR):
         hold_df = hold_df.drop_duplicates(subset=['stock_code', c_month], keep='first')
         pivot_h = hold_df.pivot(index='stock_code', columns=c_month, values=c_hold).reset_index()
         
-        # 💡 取最近 7 個月份 (例如 26M09 ~ 26M03)，才能兩兩相減算出 6 個月份的增減
         m_cols_h = sorted([c for c in pivot_h.columns if c != 'stock_code'], reverse=True)[:7]
         
         if len(m_cols_h) >= 1:
-            # 若少數公司當月尚未申報，自動往後抓最新一筆有效持股(%)
             pivot_h['B7_董監最新持股(%)'] = pivot_h[m_cols_h].bfill(axis=1).iloc[:, 0]
         else:
             pivot_h['B7_董監最新持股(%)'] = np.nan
@@ -1097,7 +1169,6 @@ def process_b7_features(DATA_DIR):
             'B7_前5月增減(%)'
         ]
         
-        # 依序計算每個月份與前一個月份的差值；若歷史檔案還不夠多則填 NaN
         for i, col_name in enumerate(delta_cols):
             if len(m_cols_h) >= i + 2:
                 pivot_h[col_name] = (pivot_h[m_cols_h[i]] - pivot_h[m_cols_h[i+1]]).round(2)
@@ -1114,7 +1185,6 @@ def process_b7_features(DATA_DIR):
             elif val > -0.1: base_trend = "↘️ 微減"
             else: base_trend = "🚨 大減"
             
-            # 💡 自動統計「董監連N月增」(如誠美材連3增)，方便在網頁與 NBLM 直接搜尋
             consec_inc = 0
             for c in delta_cols:
                 v = row.get(c, np.nan)
@@ -1130,6 +1200,7 @@ def process_b7_features(DATA_DIR):
         
         keep_cols = ['stock_code', 'B7_董監最新持股(%)', 'B7_董監持股動態'] + delta_cols
         df_b7_features = pd.merge(df_b7_features, pivot_h[keep_cols], on='stock_code', how='left')
+
     # --- 2. 計算質押比趨勢 ---
     if c_pledge:
         pledge_df = master_df[['stock_code', c_month, c_pledge]].copy()
@@ -1141,12 +1212,10 @@ def process_b7_features(DATA_DIR):
         if len(m_cols_p) >= 2:
             pivot_p['B7_近月質押增減(%)'] = (pivot_p[m_cols_p[0]] - pivot_p[m_cols_p[1]]).round(2)
             pivot_p['B7_最新質押比(%)'] = pivot_p[m_cols_p[0]]
-            # 👇 修改這裡：增加高質押比的判定 👇
             def get_pledge_trend(row):
                 val = row['B7_近月質押增減(%)']
                 latest_ratio = row['B7_最新質押比(%)']
                 
-                # 先抓出基本動態
                 if pd.isna(val): base_trend = "⚪ 無資料"
                 elif val >= 5.0: base_trend = "🚨 暴增"
                 elif val >= 1.0: base_trend = "⚠️ 大增"
@@ -1156,7 +1225,6 @@ def process_b7_features(DATA_DIR):
                 elif val <= -1.0: base_trend = "✅ 大減"
                 else:            base_trend = "↘️ 微減"
                 
-                # 如果質押比大於 50%，強制掛上高危險標籤
                 if pd.notna(latest_ratio) and latest_ratio >= 50.0:
                     return f"🔥極度危險 ({base_trend})"
                 elif pd.notna(latest_ratio) and latest_ratio >= 30.0:
@@ -1164,10 +1232,7 @@ def process_b7_features(DATA_DIR):
                 else:
                     return base_trend
 
-            # 注意！這裡 apply 的寫法改為 axis=1 因為我們要同時讀兩個欄位
             pivot_p['B7_質押動態'] = pivot_p.apply(get_pledge_trend, axis=1)
-            # 👆 修改到這裡 👆
-            
             df_b7_features = pd.merge(df_b7_features, pivot_p[['stock_code', 'B7_最新質押比(%)', 'B7_近月質押增減(%)', 'B7_質押動態']], on='stock_code', how='left')
 
     # --- 3. 抓取其他最新數據 ---
@@ -1185,6 +1250,7 @@ def process_b7_features(DATA_DIR):
         df_b7_features = pd.merge(df_b7_features, latest_df[['stock_code', 'B7_董監質押(萬張)']], on='stock_code', how='left')
 
     return df_b7_features
+
 # ==========================================
 # 模組新增：B5 大股東持股動向 (週級別特徵)
 # ==========================================
@@ -1271,7 +1337,7 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
             else:
                 idx = all_dates_4.index(date_4)
                 merged[idx] = pd.concat([merged[idx], comb]).drop_duplicates(subset=['stock_code'], keep='first').reset_index(drop=True)
-#
+
     if merged:
         master = merged[0]
         for m in merged[1:]: 
@@ -1322,11 +1388,9 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
         master[f'B5_{target_level}週動態'] = master[f"DELTA_{latest_date_4}"].apply(get_1w_trend)
         master[f'B5_{target_level}6週動態'] = master[six_week_col].apply(get_6w_trend)
 
-        # 👇👇👇 針對「1千」與「400」張大戶進行 1/4/6/12 週試算與排名 👇👇👇
         if target_level in ['1千', '400']:
             TOP_N_RANK = 200
             
-            # 1. 連買動態
             all_delta_cols = [f"DELTA_{d}" for d in sorted_dates_4 if f"DELTA_{d}" in master.columns]
             delta_matrix = master[all_delta_cols].to_numpy()
             def calc_b5_streak(row_arr):
@@ -1344,7 +1408,6 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
                 return "🔄 持平"
             master[f'B5_{target_level}_連買動態'] = [calc_b5_streak(r) for r in delta_matrix]
 
-            # 2. 計算 1 / 4 / 6 / 12 週增減(%)、排名、△排名
             for w in [1, 4, 6, 12]:
                 curr_w_cols = [f"DELTA_{d}" for d in sorted_dates_4[:w] if f"DELTA_{d}" in master.columns]
                 prev_w_cols = [f"DELTA_{d}" for d in sorted_dates_4[1:w+1] if f"DELTA_{d}" in master.columns]
@@ -1379,7 +1442,6 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
 
                 master[delta_rank_col] = [calc_b5_rank_delta(c, p) for c, p in zip(master[rank_col], prev_rank)]
 
-            # 3. 上榜區塊標籤
             def make_b5_section_tags(row):
                 tags = []
                 for w, label in [(1, '🔴1週'), (4, '🟡4週'), (6, '🟢6週'), (12, '🔵12週')]:
@@ -1388,22 +1450,15 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
                 return " ".join(tags)
             master[f'B5_{target_level}_上榜區塊'] = master.apply(make_b5_section_tags, axis=1)
 
-        # 先將 DELTA_XXXX 轉為當週/前N週名稱
         master = master.rename(columns=rename_dict)
         
-        # 🎯 嚴格定義欄位順序（1千 與 400 皆採用同質性聚落排序）
         if target_level in ['1千', '400']:
             cols_order = [
                 'stock_code',
-                # 1. 總覽與動態區
                 f'B5_{target_level}_上榜區塊', f'B5_{target_level}_連買動態', f'B5_{target_level}週動態', f'B5_{target_level}6週動態', f'B5_{target_level}_最新持有(%)',
-                # 2. 多期程增減(%)區 (1週 -> 4週 -> 6週 -> 12週)
                 f'B5_{target_level}_當週增減(%)', f'B5_{target_level}_4週增減(%)', f'B5_{target_level}_6週增減(%)', f'B5_{target_level}_12週增減(%)',
-                # 3. 多期程排名區
                 f'B5_{target_level}_1週排名', f'B5_{target_level}_4週排名', f'B5_{target_level}_6週排名', f'B5_{target_level}_12週排名',
-                # 4. 多期程 △排名區
                 f'B5_{target_level}_1週△排名', f'B5_{target_level}_4週△排名', f'B5_{target_level}_6週△排名', f'B5_{target_level}_12週△排名',
-                # 5. 歷週明細區 (前1週 ~ 前5週)
                 f'B5_{target_level}_前1週增減(%)', f'B5_{target_level}_前2週增減(%)', f'B5_{target_level}_前3週增減(%)', f'B5_{target_level}_前4週增減(%)', f'B5_{target_level}_前5週增減(%)'
             ]
         else:
@@ -1439,6 +1494,7 @@ def process_b5_features(DATA_DIR):
     master_b5['B5_大戶共振_雙增'] = np.where((s_1k_6w > 0) & (s_1k_1w > 0) & (s_400_6w > 0) & (s_400_1w > 0), '✔️', '')
     
     return master_b5
+
 # ==========================================
 # 模組五：大一統合併與終極精算
 # ==========================================
@@ -1457,7 +1513,7 @@ def run_master_pipeline():
         
     print(f"\n🎯 系統鎖定基準日期: {target_date} (以 B0 最新日期為發動機)")
     
-    # 👇👇👇 新增：執行 B00 大盤與期權宏觀模組，並將「相對大盤強弱」插入 df_b0 前段 👇👇👇
+    # 執行 B00 大盤與期權宏觀模組，並將「相對大盤強弱」插入 df_b0 前段
     macro_info = process_b00_macro_features(DATA_DIR, OUTPUT_DIR, target_date)
     if pd.notna(macro_info.get('twse_pct')):
         bench_pct = macro_info['twse_pct']
@@ -1482,10 +1538,9 @@ def run_master_pipeline():
         insert_pos = df_b0.columns.get_loc('資金延續趨勢') + 1 if '資金延續趨勢' in df_b0.columns else 5
         df_b0.insert(insert_pos, 'B0_強於大盤(%)', alpha_series)
         df_b0.insert(insert_pos + 1, 'B0_相對大盤強弱', alpha_tag)
-    # 👆👆👆 ==================================================================== 👆👆👆
     
     # 2. 將基準日期傳入所有子模組
-    df_b1 = process_b1_features(DATA_DIR, target_date)
+    df_b1, b1_alerts = process_b1_features(DATA_DIR, target_date)  # 🛡️ 接收 b1_alerts
     df_b23 = process_b2_b3_features(DATA_DIR, target_date)
     df_b4 = process_b4_features(DATA_DIR, target_date)
     df_b5 = process_b5_features(DATA_DIR)
@@ -1536,7 +1591,6 @@ def run_master_pipeline():
             if f'B1_{d}日△Change' in df_master.columns and f'{d}日均價' in df_master.columns:
                 df_master[f'B1_{d}日法人金額(萬)'] = (df_master['估算總發行張數'] * (df_master[f'B1_{d}日△Change'] / 100) * df_master[f'{d}日均價']) / 10
 
-        # 👇👇👇 針對「1千」與「400」張大戶同步計算：1. 異動性質檢定  2. 多期程斥資金額(萬) 👇👇👇
         for lvl in ['1千', '400']:
             b5_weekly_cols = [c for c in [f'B5_{lvl}_當週增減(%)', f'B5_{lvl}_前1週增減(%)', f'B5_{lvl}_前2週增減(%)', 
                                           f'B5_{lvl}_前3週增減(%)', f'B5_{lvl}_前4週增減(%)', f'B5_{lvl}_前5週增減(%)'] if c in df_master.columns]
@@ -1582,7 +1636,7 @@ def run_master_pipeline():
                 return "⚪ 資料異常"
         df_master['B6_防守價位狀態'] = df_master.apply(check_block_trade_defense, axis=1)
 
-    # 🧩 欄位智慧重排 (將 B5_1千 與 B5_400 的 異動性質 與 金額(萬) 精準插回對應聚落中)
+    # 🧩 欄位智慧重排
     base_and_b0 = [c for c in df_master.columns if not re.match(r'^B[1234567]_', c)] 
     b1_cols = [c for c in df_master.columns if c.startswith('B1_')]
     b2_cols = [c for c in df_master.columns if c.startswith('B2_')]
@@ -1611,7 +1665,6 @@ def run_master_pipeline():
     b7_cols = [c for c in df_master.columns if c.startswith('B7_')] 
     
     ordered_cols = base_and_b0 + b1_cols + b2_cols + b3_cols + b4_cols + b5_cols + b6_cols + b7_cols 
-    # === 前方維持原本的欄位重排與合併 ===
     missing_cols = [c for c in df_master.columns if c not in ordered_cols]
     df_master = df_master[ordered_cols + missing_cols]
     
@@ -1619,11 +1672,11 @@ def run_master_pipeline():
     out_csv = f"{OUTPUT_DIR}/{target_date}_master_features.csv"
     out_ai_txt = f"{OUTPUT_DIR}/{target_date}_master_features_AI_Analysis.txt"
     
-    # 🌟 1. 統一將 df_master 所有浮點數四捨五入至小數點後第 2 位 (消除 .6666666667 無限小數)
+    # 🌟 1. 統一將 df_master 所有浮點數四捨五入至小數點後第 2 位
     float_cols = df_master.select_dtypes(include=['float32', 'float64']).columns
     df_master[float_cols] = df_master[float_cols].round(2)
 
-    # 💾 2. 先輸出 CSV 與 NBLM 專用 TXT（確保不受 Parquet 型別錯誤影響）
+    # 💾 2. 先輸出 CSV 與 NBLM 專用 TXT
     df_master.to_csv(out_csv, index=False, encoding='utf-8-sig')
 
     # 🤖 3. 輸出給 AI (NotebookLM) 專用大表
@@ -1632,7 +1685,7 @@ def run_master_pipeline():
         df_ai[col] = df_ai[col].map(lambda x: "" if pd.isna(x) else ("0" if x == 0 else f"{x:.2f}".rstrip('0').rstrip('.')))
     df_ai.to_csv(out_ai_txt, index=False, encoding='utf-8')
 
-    # 💾 4. 輸出 Parquet（若個別欄位型別混雜則自動轉字串保護，避免報錯中斷）
+    # 💾 4. 輸出 Parquet（若個別欄位型別混雜則自動轉字串保護）
     try:
         df_master.to_parquet(out_parquet, index=False)
     except Exception as e:
@@ -1644,6 +1697,18 @@ def run_master_pipeline():
 
     print(f"\n🎉 完美大一統 B0~B7 ETL 執行完畢！")
     print(f"📁 檔案已存至：\n  - {out_parquet}\n  - {out_csv}\n  - {out_ai_txt} (🤖 AI NBLM 專用檔)")
+
+    # 🛡️ 置底醒目警報（放在 Enter 關閉視窗正上方，確保不會被洗掉）
+    if b1_alerts:
+        print("\n" + "!" * 72)
+        print("🚨 【人為注意：B1 籌碼資料異常／尚未更新警報】")
+        for msg in b1_alerts:
+            print(f"   {msg}")
+        print("👉 建議處置：B0/B2~B7 已正常產出；待 GitHub (DDong) 更新完成後，")
+        print("            請重抓 B1 檔案並重新執行本腳本覆蓋即可！")
+        print("!" * 72)
+    else:
+        print("\n✅ 【B1 新鮮度檢核通過】GitHub 遠端與本地歷史檔皆已正常更新！")
 
 # ==========================================
 # 程式執行入口 (含錯誤捕捉與防閃退暫停)

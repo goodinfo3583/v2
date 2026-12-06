@@ -1,0 +1,720 @@
+# -*- coding: utf-8 -*-
+r"""
+build_nblm_pack.py (v2.1)
+獨立下游封裝層：跨資料夾直讀 M0-M7 + B00大盤期權 (v2\data) + 5 份主力運算檔 (Desktop\爬蟲\data_cache)
+自動輸出 3 份高密度 NotebookLM 專用戰情檔至 Desktop\NBLM_每日上傳。
+"""
+
+import io
+import re
+import traceback
+from pathlib import Path
+import pandas as pd
+
+# ==========================================
+# 1. 跨資料夾直讀＋日期自動對齊＋核心參數區
+# ==========================================
+MASTER_DIR = Path(r"C:\Users\User\Documents\GitHub\v2\data")
+MICRO_DIR  = Path(r"C:\Users\User\Desktop\爬蟲\data_cache")
+OUT_DIR    = Path(r"C:\Users\User\Desktop\NBLM_每日上傳")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# 你的持股與必盯觀察名單（無論是否通過預篩，一定會生成完整戰情卡）
+WATCHLIST = ["2330", "2317", "3023", "2618", "1477", "6271"]
+
+# 預篩參數
+TOP_N_CANDIDATES = 50        # 戰情卡最多產出幾檔精銳候選股（不含 WATCHLIST）
+MIN_TURNOVER_WAN = 1500      # 全市場精簡表最低日成交額門檻（萬元）
+B00_HISTORY_DAYS = 15        # 大盤與期權歷史總表保留近幾個交易日
+
+# 指標基準 ETF（固定列進資金風向儀表板細部清單）
+BENCHMARK_ETFS = [
+    "0050", "006208", "00631L", "00675L", "00632R", "00676R",
+    "00679B", "00687B", "00680L", "00937B", "00720B", "00751B",
+    "0056", "00878", "00919", "00929",
+    "0052", "00881", "00891", "00830", "00757", "00708L"
+]
+
+
+def find_latest_file(folders: list[Path], pattern: str) -> Path:
+    for folder in folders:
+        if folder.exists():
+            matches = sorted(folder.glob(pattern))
+            if matches:
+                return matches[-1]
+    return folders[0] / f"__NOT_FOUND__{pattern}"
+
+
+def find_micro_by_date(folder: Path, iso_date: str, keyword: str) -> Path:
+    exact = sorted(folder.glob(f"*{iso_date}*{keyword}*"))
+    if exact:
+        return exact[-1]
+    fallback = sorted(folder.glob(f"*{keyword}*"))
+    if fallback:
+        print(f"⚠️ [日期落差警告] 找不到 {iso_date} 的「{keyword}」，暫以舊檔代替：{fallback[-1].name}")
+        return fallback[-1]
+    print(f"⚠️ [缺檔警告] {folder} 中找不到任何「{keyword}」檔案")
+    return folder / f"__NOT_FOUND__{keyword}"
+
+
+MASTER_FILE = find_latest_file([MASTER_DIR], "*master_features_AI*")
+B00_FILE    = find_latest_file([MASTER_DIR, MICRO_DIR], "*B00*大盤與期權*")
+
+_m = re.search(r"(\d{8})", MASTER_FILE.name)
+TRADE_DATE = _m.group(1) if _m else "LATEST"
+ISO_DATE   = f"{TRADE_DATE[:4]}-{TRADE_DATE[4:6]}-{TRADE_DATE[6:8]}" if len(TRADE_DATE) == 8 else ""
+
+MOMENTUM_FILE   = find_micro_by_date(MICRO_DIR, ISO_DATE, "momentum_latest_NBLM")
+TOFU_FILE       = find_micro_by_date(MICRO_DIR, ISO_DATE, "scan_依股價乖離率吃豆腐排行_NBLM")
+MULTI_SCAN_FILE = find_micro_by_date(MICRO_DIR, ISO_DATE, "scan_多期程主力買超統計_NBLM")
+TOP15_FILE      = find_micro_by_date(MICRO_DIR, ISO_DATE, "NBLM_Top15分點矩陣")
+TRENDS_FILE     = find_micro_by_date(MICRO_DIR, ISO_DATE, "stock_trends_master_NBLM")
+
+
+# ==========================================
+# 2. 基礎工具函式
+# ==========================================
+def safe_read_table(path: Path, label: str = "") -> pd.DataFrame:
+    if not path.exists():
+        print(f"[跳過] 找不到檔案：{path.name}")
+        return pd.DataFrame()
+
+    for enc in ("utf-8-sig", "utf-8", "cp950"):
+        try:
+            with open(path, "r", encoding=enc) as f:
+                first_line = f.readline()
+            sep = "\t" if first_line.count("\t") > first_line.count(",") else ","
+            df = pd.read_csv(path, sep=sep, dtype=str, encoding=enc, low_memory=False)
+            df.columns = [c.strip() for c in df.columns]
+
+            code_matched = False
+            for col in ["stock_code", "代號", "股票代號", "證券代號", "code", "Code"]:
+                if col in df.columns:
+                    df = df.rename(columns={col: "stock_code"})
+                    df["stock_code"] = df["stock_code"].fillna("").astype(str).str.strip()
+                    code_matched = True
+                    break
+
+            tag = f"【{label}】" if label else ""
+            if code_matched:
+                print(f"  ✓ 讀取{tag} {path.name}：{len(df):,} 列 × {len(df.columns)} 欄")
+            else:
+                print(f"  ⚠️ 讀取{tag} {path.name}：未偵測到代號欄（前5欄：{list(df.columns[:5])}）")
+            return df
+        except UnicodeDecodeError:
+            continue
+        except Exception as e:
+            print(f"  ⚠️ 讀取 {path.name} 失敗：{e}")
+            return pd.DataFrame()
+    return pd.DataFrame()
+
+
+def read_text_auto(path: Path) -> str:
+    if not path.exists():
+        return ""
+    for enc in ("utf-8-sig", "utf-8", "cp950"):
+        try:
+            return path.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            continue
+    return ""
+
+
+def to_num(series: pd.Series) -> pd.Series:
+    return pd.to_numeric(
+        series.fillna("").astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False),
+        errors="coerce"
+    )
+
+
+def get_clean(row, col: str, default: str = "-") -> str:
+    if col not in row.index:
+        return default
+    v = row[col]
+    if pd.isna(v):
+        return default
+    s = str(v).strip()
+    return default if s in ("", "nan", "None") else s
+
+
+def esc_md(text: str) -> str:
+    return str(text).replace("|", "／").strip()
+
+
+def fmt_val(v, suffix: str = "", decimals: int = 2, default: str = "-") -> str:
+    if pd.isna(v) or str(v).strip() in ("", "-", "nan", "None"):
+        return default
+    try:
+        num = float(str(v).replace(",", ""))
+        if decimals == 0:
+            return f"{num:,.0f}{suffix}"
+        return f"{num:,.{decimals}f}{suffix}"
+    except ValueError:
+        return str(v).strip()
+
+
+def valid_str(v) -> bool:
+    if pd.isna(v):
+        return False
+    s = str(v).strip()
+    return s not in (
+        "", "-", "nan", "None",
+        "⚪ 榜外/無資料", "⚪ 榜外無動靜", "⚪ 無明顯軌跡", "⚪ 無連續動作", "⚪ 無鉅額交易"
+    )
+
+
+# ==========================================
+# 3. 模組 A：B00 大盤期權解析 ＋ ETF/債券資金風向儀表板
+# ==========================================
+def parse_b00_to_markdown(b00_path: Path, hist_days: int = B00_HISTORY_DAYS) -> list[str]:
+    """解析 B00_大盤與期權宏觀趨勢_NBLM.txt 的三個 TSV 區塊並轉為乾淨 Markdown 表格"""
+    raw = read_text_auto(b00_path)
+    if not raw:
+        print(f"  ⚠️ 找不到或無法讀取 B00 期權檔：{b00_path.name}（將只輸出 ETF 資金風向）")
+        return []
+
+    print(f"  ✓ 讀取【B00大盤期權】 {b00_path.name}（自動併入 01 號儀表板）")
+    sections = []
+    cur_title = None
+    cur_lines = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            if cur_title:
+                sections.append((cur_title, cur_lines))
+            cur_title = s
+            cur_lines = []
+        elif cur_title and "\t" in line:
+            cur_lines.append(line.rstrip("\r\n"))
+    if cur_title:
+        sections.append((cur_title, cur_lines))
+
+    md_lines = []
+    for title, tsv_lines in sections:
+        if not tsv_lines:
+            continue
+        df = pd.read_csv(io.StringIO("\n".join(tsv_lines)), sep="\t", dtype=str).fillna("")
+        df.columns = [c.strip() for c in df.columns]
+        for c in df.columns:
+            df[c] = df[c].str.strip()
+
+        if "一、" in title:
+            df = df.head(hist_days)
+            df = df.loc[:, (df != "").any(axis=0)]
+            md_lines.append(f"## 一、大盤指數、資券、期貨與選擇權 PC 比近 {len(df)} 日歷史總表")
+            md_lines.append("")
+        elif "二、" in title:
+            num_cols = df.columns[2:]
+            mask_nonzero = df[num_cols].apply(
+                lambda r: any(v not in ("", "0", "0.0", "-0.0") for v in r), axis=1
+            )
+            df = df[mask_nonzero]
+            md_lines.append("## 二、最新交易日三大法人期貨各商品部位明細")
+            md_lines.append("")
+        elif "三、" in title:
+            md_lines.append("## 三、最新交易日臺指選擇權近端莊家支撐與壓力 Top 5 明細")
+            md_lines.append("")
+            md_lines.append(
+                "> ⚠️ **莊家牆判讀護欄**：若近端合約（如週五 `F` 或週三 `W`）最後成交價接近歸零（跌幅達 `-90%` 以上），"
+                "代表該合約已於盤中結算，研判下一個交易日攻防位階時，應優先以**尚未結算之次近端週選（如 `W2`）與月選**之 Call/Put 莊家牆為準。"
+            )
+            md_lines.append("")
+        else:
+            md_lines.append(title)
+            md_lines.append("")
+
+        md_lines.append("| " + " | ".join(df.columns) + " |")
+        md_lines.append("| " + " | ".join([":---"] * len(df.columns)) + " |")
+        for _, r in df.iterrows():
+            vals = [esc_md(r[c]) or "-" for c in df.columns]
+            md_lines.append("| " + " | ".join(vals) + " |")
+        md_lines.append("")
+
+    return md_lines
+
+
+def classify_etf(code: str, name: str) -> str:
+    code = str(code or "")
+    name = str(name or "")
+    if code.startswith("02"):
+        return "8. 其他台股/主動型ETF與ETN"
+    if code in {"0050", "006208", "00631L", "00675L", "00685L", "00663L", "00632R", "00676R", "006204", "006203", "00922", "00923"}:
+        return "1. 大盤市值與槓反"
+    if code.endswith("B") or "債" in name:
+        if any(k in name for k in ["美債", "公債", "主權債"]):
+            return "2. 美債與主權公債"
+        return "3. 投等債與公司/金融債"
+    if code.endswith(("U", "L", "R")) and any(k in name for k in ["黃金", "白銀", "石油", "原油", "布蘭特", "銅", "黃豆", "美元", "日圓"]):
+        return "6. 原物料與匯率避險"
+    if any(k in name for k in ["高股息", "高息", "優息", "息收", "股利"]):
+        return "4. 高股息內資池"
+    if any(k in name for k in ["半導體", "晶圓", "科技", "AI", "5G", "電動車", "綠能", "資安", "太空", "通訊", "生技", "機器人"]):
+        return "5. 科技與主題板塊"
+    if any(k in name for k in ["美國", "美股", "北美", "S&P", "NASDAQ", "道瓊", "FANG", "日本", "日經", "中國", "陸股", "A50", "滬深", "上証", "深証", "深100", "恒生", "香港", "印度", "歐洲", "越南", "全球", "新興", "日韓", "亞洲"]):
+        return "7. 海外市場與區域"
+    return "8. 其他台股/主動型ETF與ETN"
+
+
+def build_etf_macro_dashboard(df_etf: pd.DataFrame, b00_path: Path, out_path: Path):
+    df = df_etf.copy()
+    df["stock_name"] = df["stock_name"].fillna("")
+    df["pool"] = [classify_etf(c, n) for c, n in zip(df["stock_code"], df["stock_name"])]
+    df["_chg"] = to_num(df["漲跌幅"])
+    df["_amt_yi"] = to_num(df["今日成交額(萬)"]).fillna(0) / 10000.0
+    df["_inst_yi"] = to_num(df["B1_1日法人金額(萬)"]).fillna(0) / 10000.0
+    df["_burst5"] = to_num(df["5日爆發倍數"]).fillna(0)
+
+    lines = [
+        f"# 🌐 {ISO_DATE or TRADE_DATE} 台股大盤期權攻防位階與 ETF／債券資金風向儀表板",
+        "",
+        "> 本檔已整合「B00 大盤指數、資券、三大法人期貨、選擇權莊家牆」與「全市場 `00`/`02` ETF、債券資金流向」，供 NBLM 單檔一站完成宏觀位階與風險水位判讀。",
+        ""
+    ]
+
+    # 前半段：併入 B00 大盤與期權三張表
+    b00_md = parse_b00_to_markdown(b00_path, hist_days=B00_HISTORY_DAYS)
+    has_b00 = bool(b00_md)
+    if has_b00:
+        lines.extend(b00_md)
+        lines.append("---")
+        lines.append("")
+
+    sec_offset = ["四", "五", "六"] if has_b00 else ["一", "二", "三"]
+
+    # 後半段：ETF 與債券資金風向池
+    lines += [
+        f"## {sec_offset[0]}、ETF 與債券資金風向池總覽",
+        "",
+        "| 資金風向池 | 檔數 | 上漲家數比 | 平均漲跌幅(%) | 總成交額(億) | 法人單日合計(億) | 代表成交領頭標的 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |"
+    ]
+
+    for pool, grp in df.groupby("pool"):
+        cnt = len(grp)
+        up_cnt = int((grp["_chg"] > 0).sum())
+        avg_chg = grp["_chg"].mean()
+        avg_chg_str = f"{avg_chg:+.2f}%" if pd.notna(avg_chg) else "-"
+        sum_amt = grp["_amt_yi"].sum()
+        sum_inst = grp["_inst_yi"].sum()
+        top_reps = grp.sort_values("_amt_yi", ascending=False).head(2)
+        rep_str = "、".join([f"{r['stock_code']}{r['stock_name']}({get_clean(r, '漲跌幅')}%)" for _, r in top_reps.iterrows()])
+        lines.append(
+            f"| {pool} | {cnt} | {up_cnt}/{cnt} | {avg_chg_str} | {sum_amt:,.1f} | {sum_inst:+.2f} | {esc_md(rep_str)} |"
+        )
+
+    lines += [
+        "",
+        f"## {sec_offset[1]}、核心基準 ETF 與債券籌碼細表",
+        "",
+        "| 代號 | 名稱 | 收盤 | 漲跌% | 成交額(億) | 量價與相對強弱 | 法人合計(張) | 法人/信用關鍵訊號 |",
+        "| :--- | :--- | :---: | :---: | :---: | :--- | :---: | :--- |"
+    ]
+    df_bench = df[df["stock_code"].isin(BENCHMARK_ETFS)].copy()
+    df_bench["_order"] = df_bench["stock_code"].apply(lambda x: BENCHMARK_ETFS.index(x))
+    for _, r in df_bench.sort_values("_order").iterrows():
+        signals = [
+            get_clean(r, "B1_法人軌跡動態", ""),
+            get_clean(r, "B2_三大法人成交動態", ""),
+            get_clean(r, "B4_融資動態", ""),
+            get_clean(r, "B4_借券賣出動態", "")
+        ]
+        sig_str = "；".join([esc_md(s) for s in signals if valid_str(s)]) or "-"
+        vp_str = f"{esc_md(get_clean(r, 'B0_量價狀態'))} / {esc_md(get_clean(r, 'B0_相對大盤強弱'))}"
+        lines.append(
+            f"| {r['stock_code']} | {esc_md(r['stock_name'])} | {get_clean(r, '成交')} | {get_clean(r, '漲跌幅')}% | "
+            f"{r['_amt_yi']:.2f} | {vp_str} | {get_clean(r, 'B1_合計買賣超張數', '0')} | {sig_str} |"
+        )
+
+    df_alert = df[
+        (df["_amt_yi"] >= 0.5) &
+        ((df["_burst5"] >= 2.0) | (df["_chg"] >= 2.0))
+    ].sort_values(["_chg", "_burst5"], ascending=False).head(12)
+
+    if not df_alert.empty:
+        lines += [
+            "",
+            f"## {sec_offset[2]}、主題與異動 ETF 爆量雷達（成交額 ≥ 5,000萬 且 5D爆量 ≥ 2倍 或 漲幅 ≥ 2%）",
+            ""
+        ]
+        for _, r in df_alert.iterrows():
+            lines.append(
+                f"- **{r['stock_code']} {r['stock_name']}**：收 `{get_clean(r, '成交')}` (`{get_clean(r, '漲跌幅')}%`)｜"
+                f"成交額 `{fmt_val(r['今日成交額(萬)'], '萬', 0)}`（5D爆發 `{get_clean(r, '5日爆發倍數')}x`）｜"
+                f"{get_clean(r, 'B0_量價狀態')}｜法人 `{get_clean(r, 'B1_合計買賣超張數', '0')}張`｜"
+                f"大戶1千張週增減 `{get_clean(r, 'B5_1千_當週增減(%)')}%`"
+            )
+
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    b00_tag = "含 B00 大盤期權＋" if has_b00 else ""
+    print(f"[完成] {out_path.name}（{b00_tag}{len(df)} 檔 ETF/債券/ETN）")
+
+
+# ==========================================
+# 4. 模組 B：個股預篩漏鬥＋高密度全維度戰情卡 (.md)
+# ==========================================
+def score_and_select_stocks(df_stk: pd.DataFrame, df_mom: pd.DataFrame, df_tofu: pd.DataFrame) -> pd.DataFrame:
+    df = df_stk.copy()
+    df["_amt"] = to_num(df["今日成交額(萬)"]).fillna(0)
+    df["_chg"] = to_num(df["漲跌幅"]).fillna(0)
+    df["_score"] = 0.0
+    tags_list = []
+
+    mom_codes = set(df_mom["stock_code"]) if not df_mom.empty and "stock_code" in df_mom.columns else set()
+    tofu_codes = set(df_tofu["stock_code"]) if not df_tofu.empty and "stock_code" in df_tofu.columns else set()
+
+    for idx, r in df.iterrows():
+        s = 0.0
+        tags = []
+        code = r["stock_code"]
+
+        if code in WATCHLIST:
+            tags.append("⭐自選持股")
+
+        b0_sp = get_clean(r, "B0_特殊型態", "")
+        if "昨強今急縮" in b0_sp:
+            s += 25; tags.append("🕵️昨強今急縮")
+        if "極致窒息量" in b0_sp:
+            s += 20; tags.append("💤極致窒息量")
+        if "逆勢收紅" in get_clean(r, "B0_相對大盤強弱", "") and r["_amt"] >= 5000:
+            s += 15; tags.append("👑逆勢抗跌")
+        if "資金湧入" in get_clean(r, "資金延續趨勢", ""):
+            s += 10
+
+        b1_up = get_clean(r, "B1_正向上榜區塊", "")
+        if b1_up:
+            periods = [p for p in b1_up.split(",") if p.strip()]
+            s += len(periods) * 8
+            if len(periods) >= 3:
+                tags.append(f"🏛️法人{len(periods)}期程鎖碼")
+
+        if get_clean(r, "B5_大戶共振_雙增", "") == "✔️":
+            s += 25; tags.append("🐳大戶雙增")
+        if "市場現貨吸籌" in get_clean(r, "B5_1千_異動性質", ""):
+            s += 10
+        b5_wk = get_clean(r, "B5_1千週動態", "")
+        if "劇增" in b5_wk or "大增" in b5_wk:
+            s += 15; tags.append("🚀千張大戶急吸")
+
+        squeeze_cnt = sum(
+            1 for col in ["B4_軋空_融資大減", "B4_軋空_借券回補", "B4_軋空_融券大增"]
+            if get_clean(r, col, "") == "✔️"
+        )
+        if squeeze_cnt >= 2:
+            s += 20; tags.append("🔥軋空雙訊號")
+
+        if "強勢站上" in get_clean(r, "B6_防守價位狀態", ""):
+            s += 15; tags.append("🧱鉅額強勢站上")
+
+        if code in tofu_codes:
+            s += 12; tags.append("🎯吃豆腐上榜")
+        if code in mom_codes:
+            s += 5
+
+        if r["_amt"] < MIN_TURNOVER_WAN and code not in WATCHLIST:
+            s -= 50
+
+        df.at[idx, "_score"] = s
+        tags_list.append(" / ".join(tags) if tags else "一般候選")
+
+    df["_tags"] = tags_list
+
+    df_watch = df[df["stock_code"].isin(WATCHLIST)]
+    df_rest = df[~df["stock_code"].isin(WATCHLIST)].sort_values(["_score", "_amt"], ascending=False).head(TOP_N_CANDIDATES)
+    return pd.concat([df_watch, df_rest], ignore_index=True)
+
+
+def fmt_momentum(df_mom: pd.DataFrame, code: str) -> str:
+    if df_mom.empty or "stock_code" not in df_mom.columns:
+        return ""
+    sub = df_mom[df_mom["stock_code"] == code]
+    if sub.empty:
+        return ""
+    r = sub.iloc[0]
+    parts = [
+        f"集中度(1/5/10/20/60D) `{get_clean(r, '1d_conc')}% / {get_clean(r, '5d_conc')}% / {get_clean(r, '10d_conc')}% / {get_clean(r, '20d_conc')}% / {get_clean(r, '60d_conc')}%`",
+        f"斜率Δ(1/5/20D) `{get_clean(r, '單日Δ')} / {get_clean(r, '5日Δ')} / {get_clean(r, '20日Δ')}`",
+        f"主力淨買(1/5/20D) `{fmt_val(r.get('net_buy'), '張', 0)} / {fmt_val(r.get('5d_net'), '張', 0)} / {fmt_val(r.get('20d_net'), '張', 0)}`",
+        f"家數差 `{get_clean(r, '買賣家數差')}`",
+        f"隔日沖污染 `{get_clean(r, '隔日沖污染度(%)')}%`"
+    ]
+    if valid_str(r.get("今日上榜期程")):
+        parts.append(f"上榜 `{get_clean(r, '今日上榜期程')}`")
+    if valid_str(r.get("最新動態")):
+        parts.append(f"診斷 `{get_clean(r, '最新動態')}`")
+    return "｜".join(parts)
+
+
+def fmt_tofu(df_tofu: pd.DataFrame, code: str) -> str:
+    if df_tofu.empty or "stock_code" not in df_tofu.columns:
+        return ""
+    sub = df_tofu[df_tofu["stock_code"] == code]
+    if sub.empty:
+        return ""
+    items = []
+    base_diag = ""
+    for _, r in sub.iterrows():
+        p = get_clean(r, "統計期程")
+        b = get_clean(r, "最大主力分點")
+        cost = get_clean(r, "主力成本")
+        bias = get_clean(r, "乖離率(%)")
+        lots = fmt_val(r.get("主力囤貨(張)"), "張", 0)
+        ratio = get_clean(r, "成交比重(%)")
+        st = get_clean(r, "吃豆腐動態")
+        items.append(f"**{p}**({b} 均`{cost}`/乖離`{bias}%`/{lots}/佔`{ratio}%`/{st})")
+        if not base_diag and valid_str(r.get("雙層底倉診斷")):
+            base_diag = get_clean(r, "雙層底倉診斷")
+    res = " ； ".join(items)
+    if base_diag:
+        res += f" ｜ **雙層底倉**：`{base_diag}`"
+    return res
+
+
+def fmt_multi_scan(df_scan: pd.DataFrame, code: str) -> str:
+    if df_scan.empty or "stock_code" not in df_scan.columns:
+        return ""
+    sub = df_scan[df_scan["stock_code"] == code]
+    if sub.empty:
+        return ""
+    items = []
+    for _, r in sub.iterrows():
+        p = get_clean(r, "統計期程")
+        rk = get_clean(r, "市場排名")
+        drk = get_clean(r, "△市場排名")
+        streak = get_clean(r, "主力連買動態")
+        avgp = get_clean(r, "期程均價")
+        amt = get_clean(r, "斥資(億)")
+        items.append(f"**{p}**(#{rk} {drk}｜{streak}｜均`{avgp}`/斥資`{amt}億`)")
+    return " ； ".join(items)
+
+
+def fmt_top15(df_top15: pd.DataFrame, code: str, max_brokers: int = 5) -> str:
+    if df_top15.empty or "stock_code" not in df_top15.columns:
+        return ""
+    sub = df_top15[df_top15["stock_code"] == code].head(max_brokers)
+    if sub.empty:
+        return ""
+    items = []
+    for _, r in sub.iterrows():
+        bn = get_clean(r, "broker_name")
+        dyn = get_clean(r, "分點動態", "")
+        slope = get_clean(r, "5D鎖碼斜率(%)")
+        tag = f"{dyn}/斜率{slope}%" if valid_str(dyn) else f"斜率{slope}%"
+        d1 = f"1D:{get_clean(r, '1日(張)')}張(均{get_clean(r, '1日均價')})"
+        d5 = f"5D:{get_clean(r, '5日(張)')}張(均{get_clean(r, '5日均價')})"
+        d20 = f"20D:{get_clean(r, '20日(張)')}張(均{get_clean(r, '20日均價')})"
+        d60 = f"60D:{get_clean(r, '60日(張)')}張(均{get_clean(r, '60日均價')})"
+        items.append(f"**{bn}**[{tag}] {d1} / {d5} / {d20} / {d60}")
+    return " ； ".join(items)
+
+
+def fmt_trends_latest5(df_trends: pd.DataFrame, code: str) -> str:
+    if df_trends.empty or "stock_code" not in df_trends.columns:
+        return ""
+    sub = df_trends[df_trends["stock_code"] == code].copy()
+    if sub.empty:
+        return ""
+
+    date_col = next((c for c in ["trade_date", "date", "日期", "資料日期", "Date"] if c in sub.columns), None)
+    if date_col:
+        sub = sub.sort_values(date_col)
+    sub = sub.tail(5)
+
+    steps = []
+    for _, r in sub.iterrows():
+        dt = get_clean(r, date_col, "") if date_col else ""
+        dt_short = dt[-5:] if len(dt) >= 5 else dt
+        px = get_clean(r, "stock_price")
+        c1 = get_clean(r, "concentration_%")
+        c5 = get_clean(r, "5日集中度(%)")
+        prefix = f"{dt_short} " if dt_short else ""
+        steps.append(f"{prefix}價{px}(1D:{c1}%/5D:{c5}%)")
+    return " ➔ ".join(steps)
+
+
+def build_stock_battle_cards(
+    df_selected: pd.DataFrame,
+    micro_dfs: dict[str, pd.DataFrame],
+    out_path: Path
+):
+    lines = [
+        f"# 🎯 {ISO_DATE or TRADE_DATE} 精銳候選與自選持股：全維度籌碼戰情卡",
+        "",
+        f"> 本檔已完成 M0-M7 與 5 份主力分點檔之精準 Join，收錄自選持股與高分精銳候選共 **{len(df_selected)} 檔**。",
+        "> 每檔獨立成卡並內建近 5 日集中度軌跡與 1D/5D/20D/60D 全期程成本，供 NBLM 直接執行 SSR 分級、吃豆腐點位與風控停損推演。",
+        ""
+    ]
+
+    for _, r in df_selected.iterrows():
+        code = r["stock_code"]
+        name = get_clean(r, "stock_name", "")
+        lines.append("---")
+        lines.append(f"### {code} {name}｜收盤 `{get_clean(r, '成交')}` (`{get_clean(r, '漲跌幅')}%`)｜預篩分數 `{r['_score']:.0f}`")
+        lines.append(f"- **共振標籤**：{r['_tags']}")
+
+        b0_parts = [
+            f"成交額 `{fmt_val(r['今日成交額(萬)'], '萬', 0)}` (日變動 `{get_clean(r, '成交金額日變化率(%)')}%`)",
+            f"量價 `{get_clean(r, 'B0_量價狀態')}`",
+            f"相對大盤 `{get_clean(r, 'B0_相對大盤強弱')}` ({get_clean(r, 'B0_強於大盤(%)')}%)",
+            f"資金 `{get_clean(r, '資金延續趨勢')}`",
+            f"均價(5/20/60D) `{get_clean(r, '5日均價')}/{get_clean(r, '20日均價')}/{get_clean(r, '60日均價')}`",
+            f"爆發倍數(5/20D) `{get_clean(r, '5日爆發倍數')}x/{get_clean(r, '20日爆發倍數')}x`"
+        ]
+        if valid_str(r.get("B0_特殊型態")):
+            b0_parts.insert(0, f"特殊型態 `{get_clean(r, 'B0_特殊型態')}`")
+        lines.append(f"- **B0 價量結構**：{'｜'.join(b0_parts)}")
+
+        b1_parts = [
+            f"當日買賣超(外/投/自/合) `{get_clean(r, 'B1_外資買賣超張數', '0')}/{get_clean(r, 'B1_投信買賣超張數', '0')}/{get_clean(r, 'B1_自營買賣超張數', '0')}/{get_clean(r, 'B1_合計買賣超張數', '0')}張`",
+            f"總法人持股 `{get_clean(r, 'B1_總法人持股(%)')}%` (外資 `{get_clean(r, 'B1_外資持股(%)')}%`)"
+        ]
+        if valid_str(r.get("B1_正向上榜區塊")):
+            b1_parts.append(f"正向進榜 `[{get_clean(r, 'B1_正向上榜區塊')}]`")
+        if valid_str(r.get("B1_負向上榜區塊")):
+            b1_parts.append(f"衰退進榜 `[{get_clean(r, 'B1_負向上榜區塊')}]`")
+        if valid_str(r.get("B1_法人軌跡動態")):
+            b1_parts.append(f"軌跡 `{get_clean(r, 'B1_法人軌跡動態')}`")
+        if valid_str(r.get("B3_三大法人日連買動態")):
+            b1_parts.append(
+                f"連買動態(外/投/合) `{get_clean(r, 'B3_外資日連買動態')}/{get_clean(r, 'B3_投信日連買動態')}/{get_clean(r, 'B3_三大法人日連買動態')}`"
+            )
+        lines.append(f"- **B1~B3 法人動向**：{'｜'.join(b1_parts)}")
+
+        b4_parts = [
+            f"融資 `{get_clean(r, 'B4_融資動態')}` (5D `{get_clean(r, 'B4_融資_5日增減(張)')}張`)",
+            f"借券賣 `{get_clean(r, 'B4_借券賣出動態')}` (5D `{get_clean(r, 'B4_借券賣出_5日增減(萬)')}萬`)",
+            f"融券 `{get_clean(r, 'B4_融券動態')}` (5D `{get_clean(r, 'B4_融券_5日增減(張)')}張`)"
+        ]
+        flags = [lbl for col, lbl in [
+            ("B4_軋空_融資大減", "軋空:融資大減"), ("B4_軋空_借券回補", "軋空:借券回補"),
+            ("B4_軋空_融券大增", "軋空:融券大增"), ("B4_套牢_融資大增", "套牢:融資大增"),
+            ("B4_套牢_借券大增", "套牢:借券大增")
+        ] if get_clean(r, col, "") == "✔️"]
+        if flags:
+            b4_parts.append(f"標籤 `[{', '.join(flags)}]`")
+        lines.append(f"- **B4 信用與軋空**：{'｜'.join(b4_parts)}")
+
+        b5_parts = []
+        if valid_str(r.get("B5_1千_最新持有(%)")):
+            b5_parts.append(
+                f"1千張持有 `{get_clean(r, 'B5_1千_最新持有(%)')}%` (當週 `{get_clean(r, 'B5_1千_當週增減(%)')}%` / 6週 `{get_clean(r, 'B5_1千_6週增減(%)')}%`)"
+            )
+        if valid_str(r.get("B5_1千_異動性質")):
+            b5_parts.append(f"性質 `{get_clean(r, 'B5_1千_異動性質')}`")
+        if valid_str(r.get("B5_1千_連買動態")):
+            b5_parts.append(f"連買 `{get_clean(r, 'B5_1千_連買動態')}`")
+        if valid_str(r.get("B5_1千_上榜區塊")):
+            b5_parts.append(f"上榜 `[{get_clean(r, 'B5_1千_上榜區塊')}]`")
+        if get_clean(r, "B5_大戶共振_雙增", "") == "✔️":
+            b5_parts.append("**✔️ 1千張+400張雙增共振**")
+        if b5_parts:
+            lines.append(f"- **B5 大戶鎖碼**：{'｜'.join(b5_parts)}")
+
+        b67_parts = []
+        if valid_str(r.get("B6_防守價位狀態")):
+            b67_parts.append(
+                f"鉅額 `{get_clean(r, 'B6_防守價位狀態')}` (價 `{get_clean(r, 'B6_鉅額成交價區間')}` / 額 `{get_clean(r, 'B6_鉅額總額(萬)')}萬`)"
+            )
+        if valid_str(r.get("B7_董監最新持股(%)")):
+            b67_parts.append(
+                f"董監持股 `{get_clean(r, 'B7_董監最新持股(%)')}%` ({get_clean(r, 'B7_董監持股動態')}) / 質押 `{get_clean(r, 'B7_最新質押比(%)')}%` ({get_clean(r, 'B7_質押動態')})"
+            )
+        if b67_parts:
+            lines.append(f"- **B6/B7 鉅額與董監**：{'｜'.join(b67_parts)}")
+
+        s_mom = fmt_momentum(micro_dfs["動能集中度"], code)
+        if s_mom:
+            lines.append(f"- **主力動能與污染度**：{s_mom}")
+
+        s_tofu = fmt_tofu(micro_dfs["吃豆腐乖離"], code)
+        if s_tofu:
+            lines.append(f"- **主力成本吃豆腐(全期程)**：{s_tofu}")
+
+        s_scan = fmt_multi_scan(micro_dfs["多期程買超"], code)
+        if s_scan:
+            lines.append(f"- **多期程買超排行**：{s_scan}")
+
+        s_top15 = fmt_top15(micro_dfs["Top15分點"], code, max_brokers=5)
+        if s_top15:
+            lines.append(f"- **關鍵分點 Top5**：{s_top15}")
+
+        s_trend = fmt_trends_latest5(micro_dfs["趨勢斜率"], code)
+        if s_trend:
+            lines.append(f"- **近5日籌碼軌跡**：{s_trend}")
+
+        lines.append("")
+
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[完成] {out_path.name}（共輸出 {len(df_selected)} 張高密度戰情卡）")
+
+
+# ==========================================
+# 5. 模組 C：全市場個股精簡檢索表 (.txt)
+# ==========================================
+CORE_SLIM_COLS = [
+    "stock_code", "stock_name", "成交", "漲跌幅", "今日成交額(萬)",
+    "B0_量價狀態", "B0_特殊型態", "B0_相對大盤強弱", "資金延續趨勢",
+    "5日均價", "20日均價", "60日均價", "5日爆發倍數",
+    "B1_正向上榜區塊", "B1_負向上榜區塊", "B1_外資買賣超張數", "B1_投信買賣超張數",
+    "B1_合計買賣超張數", "B1_總法人持股(%)", "B1_法人軌跡動態",
+    "B4_融資動態", "B4_借券賣出動態",
+    "B5_1千_最新持有(%)", "B5_1千_當週增減(%)", "B5_大戶共振_雙增",
+    "B6_防守價位狀態", "B7_最新質押比(%)"
+]
+
+
+def build_slim_market_table(df_stk: pd.DataFrame, out_path: Path):
+    df = df_stk.copy()
+    df["_amt"] = to_num(df["今日成交額(萬)"]).fillna(0)
+    df = df[(df["_amt"] >= MIN_TURNOVER_WAN) | (df["stock_code"].isin(WATCHLIST))]
+    keep_cols = [c for c in CORE_SLIM_COLS if c in df.columns]
+    df_out = df.sort_values("_amt", ascending=False)[keep_cols]
+    df_out.to_csv(out_path, sep="\t", index=False, encoding="utf-8-sig")
+    print(f"[完成] {out_path.name}（保留 {len(df_out)} 檔活躍個股 × {len(keep_cols)} 欄）")
+
+
+# ==========================================
+# 6. 主執行流程
+# ==========================================
+def main():
+    df_master = safe_read_table(MASTER_FILE, "M0-M7主檔")
+    if df_master.empty:
+        raise FileNotFoundError(f"無法讀取主檔：{MASTER_FILE}")
+
+    is_etf = df_master["stock_code"].fillna("").str.startswith(("00", "02"))
+    df_etf = df_master[is_etf].copy()
+    df_stk = df_master[~is_etf].copy()
+    print(f"📊 分流完成：總標的 {len(df_master)} 檔（ETF/債券/ETN {len(df_etf)} 檔、個股 {len(df_stk)} 檔）")
+
+    print("\n🔍 讀取 5 份微觀主力檔：")
+    micro_dfs = {
+        "動能集中度": safe_read_table(MOMENTUM_FILE, "動能集中度"),
+        "吃豆腐乖離": safe_read_table(TOFU_FILE, "吃豆腐乖離"),
+        "多期程買超": safe_read_table(MULTI_SCAN_FILE, "多期程買超"),
+        "Top15分點": safe_read_table(TOP15_FILE, "Top15分點"),
+        "趨勢斜率": safe_read_table(TRENDS_FILE, "趨勢斜率"),
+    }
+
+    print("\n⚙️ 開始封裝輸出：")
+    build_etf_macro_dashboard(df_etf, B00_FILE, OUT_DIR / f"{TRADE_DATE}_01_大盤期權與ETF資金風向.md")
+
+    df_selected = score_and_select_stocks(df_stk, micro_dfs["動能集中度"], micro_dfs["吃豆腐乖離"])
+    build_stock_battle_cards(df_selected, micro_dfs, OUT_DIR / f"{TRADE_DATE}_02_精銳候選與持股_全維度戰情卡.md")
+
+    build_slim_market_table(df_stk, OUT_DIR / f"{TRADE_DATE}_03_全市場個股精簡檢索表.txt")
+
+
+if __name__ == "__main__":
+    try:
+        print(f"📌 鎖定交易日：{ISO_DATE or TRADE_DATE}")
+        print(f"📂 M0-M7 主檔：{MASTER_FILE}")
+        print(f"📂 B00 期權檔：{B00_FILE}")
+        print(f"📂 主力快取區：{MICRO_DIR}\n")
+        if not MASTER_FILE.exists():
+            raise FileNotFoundError(f"在 {MASTER_DIR} 找不到 *master_features_AI* 檔案")
+        main()
+        print(f"\n✅ 全部產出完成！輸出路徑：{OUT_DIR}")
+    except Exception:
+        print("\n❌ 執行發生錯誤，完整訊息如下：")
+        traceback.print_exc()
+    finally:
+        input("\n按 Enter 鍵關閉視窗...")
