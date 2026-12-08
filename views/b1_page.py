@@ -305,9 +305,9 @@ def build_block1_master_df(data_dir):
 @st.cache_data(show_spinner=False, ttl=600)
 def fetch_github_json_down():
     """獨立抓取法人持股衰退(負向)的 JSON 資料"""
-    days_list = [5, 10, 20, 30] 
+    days_list = [5, 20, 60, 120]
     json_dfs = {}
-    account, repo, branch = "voidful", "tw-institutional-stocker", "main"
+    account, repo, branch = "goodinfo3583", "DDong_tw-institutional-stocker", "main"
 
     for d in days_list:
         url = f"https://raw.githubusercontent.com/{account}/{repo}/{branch}/docs/data/top_three_inst_change_{d}_down.json"
@@ -516,7 +516,7 @@ def render_admin_panel(DATA_DIR, local_latest_date, is_updated_today, status_tex
                     all_snap_down = []
                     current_down_dfs = fetch_github_json_down()
                     
-                    for d in [5, 10, 20, 30]:
+                    for d in [5, 20, 60, 120]:
                         if d in current_down_dfs and not current_down_dfs[d].empty:
                             temp = current_down_dfs[d].copy()
                             temp['上榜區塊'] = f"{d}日衰退"
@@ -841,8 +841,8 @@ def render_b1_down_trend(DATA_DIR, down_final_df, down_date_cols):
     
     down_dfs = fetch_github_json_down()
     
-    t_down_5, t_down_10, t_down_20, t_down_30, t_down_history, t_down_all = st.tabs([
-        "🔹 🟢 5日衰退", "🔹 🟢 10日衰退", "🔹 🟢 20日衰退", "🔹 🟢 30日衰退", "🔹 單日歷史快照", "🔹  歷史衰退全能池"
+    t_down_5, t_down_20, t_down_60, t_down_120, t_down_history, t_down_all = st.tabs([
+        "🔹 🟢 5日衰退", "🔹 🟢 20日衰退", "🔹 🟢 60日衰退", "🔹 🟢 120日衰退", "🔹 單日歷史快照", "🔹  歷史衰退全能池"
     ])
     
     def render_down_table(day_key):
@@ -860,9 +860,9 @@ def render_b1_down_trend(DATA_DIR, down_final_df, down_date_cols):
             st.info(f"⚪ 尚無 {day_key} 日衰退數據。")
 
     with t_down_5: render_down_table(5)
-    with t_down_10: render_down_table(10)
     with t_down_20: render_down_table(20)
-    with t_down_30: render_down_table(30)
+    with t_down_60: render_down_table(60)
+    with t_down_120: render_down_table(120)
     
     with t_down_history:
         st.markdown("##### 📅 歷史衰退單日快照")

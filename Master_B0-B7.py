@@ -456,22 +456,29 @@ def process_b1_features(DATA_DIR, target_date):
     if gh_status.startswith("⚠️"):
         b1_alerts.append(gh_status)
 
-    def get_aligned_history(files):
+    def get_aligned_history(files, allow_fallback=False):
         valid = sorted([f for f in files if extract_date_from_name(f) <= target_date], key=extract_date_from_name, reverse=True)
-        if not valid or extract_date_from_name(valid[0]) != target_date:
-            return [] 
-        return valid
+        if not valid:
+            return [], False, ""
+        latest_d = extract_date_from_name(valid[0])
+        if latest_d != target_date:
+            if allow_fallback:
+                return valid, True, latest_d
+            return [], False, ""
+        return valid, False, latest_d
 
-    f_up_history = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*JSON_History.csv")))
-    f_down_history = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*Down_History.csv")))
-    f_foreign_ratio = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.parquet")) + glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.csv")))
+    f_up_history, _, _ = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*JSON_History.csv")), allow_fallback=False)
+    f_down_history, down_is_stale, down_actual_date = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*Down_History.csv")), allow_fallback=True)
+    f_foreign_ratio, _, _ = get_aligned_history(glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.parquet")) + glob.glob(os.path.join(DATA_DIR, "*外資持股比例*.csv")), allow_fallback=False)
 
-    # 🛡️ 防線 2A：檢查本地 JSON_History / Down_History 是否缺檔（防 11/25 慘案）
+    # 🛡️ 防線 2A：檢查本地 JSON_History / Down_History 是否缺檔或降級墊檔
     if not f_up_history:
         b1_alerts.append(f"❌ [本地缺檔] 找不到 {target_date} 的 *JSON_History.csv，正向持股與軌跡動態將缺失！")
     if not f_down_history:
-        b1_alerts.append(f"❌ [本地缺檔] 找不到 {target_date} 的 *Down_History.csv，衰退持股與負向區塊將缺失！")
-    
+        b1_alerts.append(f"❌ [本地缺檔] 完全找不到任何 *Down_History.csv，衰退持股與負向區塊將缺失！")
+    elif down_is_stale:
+        b1_alerts.append(f"⚠️ [衰退降級墊檔] 找不到 {target_date} 的 *Down_History.csv，暫以 {down_actual_date} 舊檔墊檔並標註日期！")    
+
     df_up, df_down, df_fi, d_cols = pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), []
     
     def agg_sections_func(x):
@@ -512,10 +519,17 @@ def process_b1_features(DATA_DIR, target_date):
             df = pd.read_csv(file, encoding='utf-8-sig')
             df.columns = [str(c).replace(" ", "").strip() for c in df.columns]
             df['stock_code'] = df['股票代號'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip().str.zfill(4)
+            df = df.drop_duplicates(subset=['stock_code'], keep='first')
             if i == 0:
                 df.rename(columns={'法人持股': 'B1_衰退_法人持股(%)', '上榜區塊': 'B1_負向上榜區塊', '累積衰退': 'B1_累積衰退(%)'}, inplace=True)
+                if down_is_stale and 'B1_負向上榜區塊' in df.columns:
+                    mmdd = f"{down_actual_date[4:6]}/{down_actual_date[6:8]}"
+                    df['B1_負向上榜區塊'] = df['B1_負向上榜區塊'].fillna("").astype(str).apply(
+                        lambda x: f"{x.strip()}(舊{mmdd})" if x.strip() else ""
+                    )
                 df_down = df
-            else:
+            elif not down_is_stale:
+                # 只有當衰退檔是今日最新檔時，才併入 T-1 算 1日△Change 與重複率
                 df_t1 = df[['stock_code', '法人持股']].rename(columns={'法人持股': 'B1_衰退_法人持股(%)_T1'})
                 df_down = pd.merge(df_down, df_t1, on='stock_code', how='left')
         except Exception: pass
@@ -546,9 +560,11 @@ def process_b1_features(DATA_DIR, target_date):
     master_b1 = dfs[0]
     for df in dfs[1:]: master_b1 = pd.merge(master_b1, df, on='stock_code', how='outer')
 
-    master_b1['B1_正向上榜區塊'] = master_b1.get('B1_正向上榜區塊', pd.Series(dtype=str)).fillna("")
-    master_b1['B1_負向上榜區塊'] = master_b1.get('B1_負向上榜區塊', pd.Series(dtype=str)).fillna("")
-    master_b1['B1_總法人持股(%)'] = master_b1.get('B1_正向_法人持股(%)', pd.Series(dtype=float)).combine_first(master_b1.get('B1_衰退_法人持股(%)', pd.Series(dtype=float)))
+    master_b1['B1_正向上榜區塊'] = master_b1['B1_正向上榜區塊'].fillna("") if 'B1_正向上榜區塊' in master_b1.columns else ""
+    master_b1['B1_負向上榜區塊'] = master_b1['B1_負向上榜區塊'].fillna("") if 'B1_負向上榜區塊' in master_b1.columns else ""
+    pos_hold = master_b1['B1_正向_法人持股(%)'] if 'B1_正向_法人持股(%)' in master_b1.columns else pd.Series(np.nan, index=master_b1.index)
+    neg_hold = master_b1['B1_衰退_法人持股(%)'] if 'B1_衰退_法人持股(%)' in master_b1.columns else pd.Series(np.nan, index=master_b1.index)
+    master_b1['B1_總法人持股(%)'] = pos_hold.combine_first(neg_hold)
     
     yesterday_holding = master_b1.get('持股%_1', pd.Series(np.nan, index=master_b1.index)).combine_first(
         master_b1.get('B1_衰退_法人持股(%)_T1', pd.Series(np.nan, index=master_b1.index))
@@ -638,7 +654,7 @@ def process_b1_features(DATA_DIR, target_date):
             elif '20日' in pos_sec: base_tag = "🔥 波段佈局"
             else: base_tag = "🚀 短線點火"
         elif neg_sec:
-            if '30日' in neg_sec or '20日' in neg_sec: base_tag = "☠️ 長線提款"
+            if any(k in neg_sec for k in ['120日', '60日', '30日', '20日']): base_tag = "☠️ 長線提款"
             else: base_tag = "🩸 短線棄守"
         else:
             base_tag = "⚪ 無明顯軌跡"
