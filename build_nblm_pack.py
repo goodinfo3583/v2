@@ -20,7 +20,7 @@ OUT_DIR    = Path(r"C:\Users\User\Desktop\NBLM_每日上傳")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 你的持股與必盯觀察名單（無論是否通過預篩，一定會生成完整戰情卡）
-WATCHLIST = ["2330", "00679B", "4576", "1477", "3293", "1808", "2609", "3029"]
+WATCHLIST = ["2330", "00679B", "4576", "1477", "3293", "1808", "2609", "3029", "2603", "1808", "00652"]
 
 # 預篩參數
 TOP_N_CANDIDATES = 50        # 戰情卡最多產出幾檔精銳候選股（不含 WATCHLIST）
