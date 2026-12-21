@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 r"""
-build_nblm_pack.py (v2.1)
+build_nblm_pack.py (v2.2)
 獨立下游封裝層：跨資料夾直讀 M0-M7 + B00大盤期權 (v2\data) + 5 份主力運算檔 (Desktop\爬蟲\data_cache)
 自動輸出 3 份高密度 NotebookLM 專用戰情檔至 Desktop\NBLM_每日上傳。
+v2.2 新增：老主力倒貨自動「良性換手檢核」，區分新主力接棒與倒貨流向散戶。
 """
 
 import io
@@ -20,19 +21,24 @@ OUT_DIR    = Path(r"C:\Users\User\Desktop\NBLM_每日上傳")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 你的持股與必盯觀察名單（無論是否通過預篩，一定會生成完整戰情卡）
-WATCHLIST = ["2330", "00679B", "4576", "1477", "3293", "1808", "2609", "3029", "2603", "1808", "00652"]
+WATCHLIST = ["00679B", "6526", "1477", "2548", "4540", "4576", "3413", "00652"]
 
 # 預篩參數
 TOP_N_CANDIDATES = 50        # 戰情卡最多產出幾檔精銳候選股（不含 WATCHLIST）
 MIN_TURNOVER_WAN = 1500      # 全市場精簡表最低日成交額門檻（萬元）
 B00_HISTORY_DAYS = 15        # 大盤與期權歷史總表保留近幾個交易日
 
+# 老主力倒貨「良性換手」檢核門檻
+HANDOFF_MIN_ABSORB_RATIO = 1.5   # 新主力 1D/5D 承接張數須 ≥ 老主力倒貨張數的倍數
+HANDOFF_MAX_DAYTRADE_PCT = 40.0  # 排除隔日沖假接盤上限 (%)
+HANDOFF_MAX_DUMPERS      = 2     # Top5 倒貨老主力上限（≥3 家視為集體出貨）
+
 # 指標基準 ETF（固定列進資金風向儀表板細部清單）
 BENCHMARK_ETFS = [
     "0050", "006208", "00631L", "00675L", "00632R", "00676R",
     "00679B", "00687B", "00680L", "00937B", "00720B", "00751B",
     "0056", "00878", "00919", "00929",
-    "0052", "00881", "00891", "00830", "00757", "00708L"
+    "0052", "00881", "00891", "00830", "00757", "00708L","00652"
 ]
 
 
@@ -125,6 +131,18 @@ def to_num(series: pd.Series) -> pd.Series:
         series.fillna("").astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False),
         errors="coerce"
     )
+
+
+def to_float(v, default=None):
+    if v is None or pd.isna(v):
+        return default
+    s = str(v).strip().replace(",", "").replace("%", "").replace("+", "")
+    if s in ("", "-", "nan", "None"):
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
 
 
 def get_clean(row, col: str, default: str = "-") -> str:
@@ -507,6 +525,138 @@ def fmt_top15(df_top15: pd.DataFrame, code: str, max_brokers: int = 5) -> str:
     return " ； ".join(items)
 
 
+def evaluate_old_broker_handoff(
+    stk_row: pd.Series,
+    df_mom: pd.DataFrame,
+    df_top15: pd.DataFrame,
+    code: str,
+    max_brokers: int = 5
+) -> str:
+    """
+    當 Top5 分點出現「老主力倒貨」時，自動交叉檢核是否由新主力良性換手承接，
+    或籌碼實質流向散戶／多老主力集體撤退。未出現老主力倒貨時回傳空字串。
+    """
+    if df_top15.empty or "stock_code" not in df_top15.columns:
+        return ""
+    sub_top5 = df_top15[df_top15["stock_code"] == code].head(max_brokers)
+    if sub_top5.empty:
+        return ""
+
+    dumpers = []
+    non_dumpers = []
+    for _, br in sub_top5.iterrows():
+        dyn = get_clean(br, "分點動態", "")
+        if "老主力倒貨" in dyn:
+            dumpers.append(br)
+        else:
+            non_dumpers.append(br)
+
+    if not dumpers:
+        return ""
+
+    dumper_names = [get_clean(b, "broker_name") for b in dumpers]
+    dump_1d = sum(abs(min(0.0, to_float(b.get("1日(張)"), 0.0))) for b in dumpers)
+    dump_5d = sum(abs(min(0.0, to_float(b.get("5日(張)"), 0.0))) for b in dumpers)
+
+    absorb_1d = sum(max(0.0, to_float(b.get("1日(張)"), 0.0)) for b in non_dumpers)
+    absorb_5d = sum(max(0.0, to_float(b.get("5日(張)"), 0.0)) for b in non_dumpers)
+
+    # 挑出主要承接分點名稱（優先列出急吞鎖碼與買超張數最大者）
+    buyers = []
+    for b in non_dumpers:
+        n1 = max(0.0, to_float(b.get("1日(張)"), 0.0))
+        n5 = max(0.0, to_float(b.get("5日(張)"), 0.0))
+        if n1 > 0 or n5 > 0:
+            is_rush = 1 if "急吞鎖碼" in get_clean(b, "分點動態", "") else 0
+            buyers.append((is_rush, n5 + n1, get_clean(b, "broker_name")))
+    buyers.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    buyer_names = [x[2] for x in buyers[:3]]
+
+    # 讀取動能集中度與隔日沖欄位
+    conc_1d = conc_5d = broker_diff = daytrade = None
+    if not df_mom.empty and "stock_code" in df_mom.columns:
+        sub_mom = df_mom[df_mom["stock_code"] == code]
+        if not sub_mom.empty:
+            mr = sub_mom.iloc[0]
+            conc_1d = to_float(mr.get("1d_conc"))
+            conc_5d = to_float(mr.get("5d_conc"))
+            broker_diff = to_float(mr.get("買賣家數差"))
+            daytrade = to_float(mr.get("隔日沖污染度(%)"))
+
+    # 讀取價格與信用欄位
+    close_px = to_float(stk_row.get("成交"))
+    chg_pct = to_float(stk_row.get("漲跌幅"))
+    ma5_px = to_float(stk_row.get("5日均價"))
+    margin_dyn = get_clean(stk_row, "B4_融資動態", "")
+
+    reasons = []
+
+    # 條件 1：避免 3 家以上老主力集體撤退
+    if len(dumpers) > HANDOFF_MAX_DUMPERS:
+        reasons.append(f"多老主力集體撤退({len(dumpers)}家)")
+
+    # 條件 2：確認籌碼集中、未流向散戶
+    if conc_1d is None:
+        reasons.append("1D集中度無資料")
+    elif conc_1d <= 0:
+        reasons.append(f"1D集中度({conc_1d:.2f}%)≤0")
+
+    if conc_5d is None:
+        reasons.append("5D集中度無資料")
+    elif conc_5d <= 0:
+        reasons.append(f"5D集中度({conc_5d:.2f}%)≤0")
+
+    if broker_diff is None:
+        reasons.append("家數差無資料")
+    elif broker_diff >= 0:
+        reasons.append(f"家數差({broker_diff:+.0f})≥0流向散戶")
+
+    # 條件 3：新主力 1D 與 5D 承接張數須 ≥ 老主力倒貨 1.5 倍
+    ratio_1d = (absorb_1d / dump_1d) if dump_1d > 0 else (float("inf") if absorb_1d > 0 else 0.0)
+    ratio_5d = (absorb_5d / dump_5d) if dump_5d > 0 else (float("inf") if absorb_5d > 0 else 0.0)
+
+    if absorb_1d <= 0 and absorb_5d <= 0:
+        reasons.append("無新主力正買超承接")
+    else:
+        if dump_1d > 0 and absorb_1d < dump_1d * HANDOFF_MIN_ABSORB_RATIO:
+            reasons.append(f"1D承接比({ratio_1d:.2f}x)<{HANDOFF_MIN_ABSORB_RATIO}x")
+        if dump_5d > 0 and absorb_5d < dump_5d * HANDOFF_MIN_ABSORB_RATIO:
+            reasons.append(f"5D承接比({ratio_5d:.2f}x)<{HANDOFF_MIN_ABSORB_RATIO}x")
+
+    # 條件 4：排除隔日沖假接盤與散戶融資暴衝
+    if daytrade is None:
+        reasons.append("隔日沖無資料")
+    elif daytrade > HANDOFF_MAX_DAYTRADE_PCT:
+        reasons.append(f"隔日沖({daytrade:.1f}%)>{HANDOFF_MAX_DAYTRADE_PCT:.0f}%")
+
+    if "散戶大舉進場" in margin_dyn:
+        reasons.append("融資散戶大舉進場")
+
+    # 條件 5：當日收紅或守穩 5MA
+    price_ok = (
+        (chg_pct is not None and chg_pct >= 0) or
+        (close_px is not None and ma5_px is not None and close_px >= ma5_px)
+    )
+    if not price_ok:
+        reasons.append("收黑且破5MA")
+
+    r1_str = f"{ratio_1d:.1f}x" if ratio_1d != float("inf") else "∞"
+    r5_str = f"{ratio_5d:.1f}x" if ratio_5d != float("inf") else "∞"
+    dump_str = f"倒貨[{'/'.join(dumper_names)} 1D:-{dump_1d:,.0f}/5D:-{dump_5d:,.0f}張]"
+    buyer_lbl = f"{'/'.join(buyer_names)} " if buyer_names else ""
+    absorb_str = f"承接[{buyer_lbl}1D:+{absorb_1d:,.0f}/5D:+{absorb_5d:,.0f}張｜比值 {r1_str}/{r5_str}]"
+
+    if not reasons:
+        return f"`🔄 主力良性換手 (豁免觀察)`｜{dump_str} vs {absorb_str}｜籌碼集中未流向散戶＋隔日沖≤{HANDOFF_MAX_DAYTRADE_PCT:.0f}%"
+
+    fail_tag = (
+        "🚨 多老主力集體出貨 (維持排雷)"
+        if len(dumpers) > HANDOFF_MAX_DUMPERS
+        else "🚨 倒貨未過換手檢核 (維持排雷)"
+    )
+    return f"`{fail_tag}`｜{dump_str} vs {absorb_str}｜未達標：{'、'.join(reasons)}"
+
+
 def fmt_trends_latest5(df_trends: pd.DataFrame, code: str) -> str:
     if df_trends.empty or "stock_code" not in df_trends.columns:
         return ""
@@ -540,7 +690,7 @@ def build_stock_battle_cards(
         f"# 🎯 {ISO_DATE or TRADE_DATE} 精銳候選與自選持股：全維度籌碼戰情卡",
         "",
         f"> 本檔已完成 M0-M7 與 5 份主力分點檔之精準 Join，收錄自選持股與高分精銳候選共 **{len(df_selected)} 檔**。",
-        "> 每檔獨立成卡並內建近 5 日集中度軌跡與 1D/5D/20D/60D 全期程成本，供 NBLM 直接執行 SSR 分級、吃豆腐點位與風控停損推演。",
+        "> 每檔獨立成卡並內建近 5 日集中度軌跡、1D/5D/20D/60D 全期程成本與 `老主力換手檢核`（自動區分 `🔄 主力良性換手` 與 `🚨 倒貨流向散戶`），供 NBLM 直接執行 SSR 分級、吃豆腐點位與風控停損推演。",
         ""
     ]
 
@@ -636,6 +786,12 @@ def build_stock_battle_cards(
         s_top15 = fmt_top15(micro_dfs["Top15分點"], code, max_brokers=5)
         if s_top15:
             lines.append(f"- **關鍵分點 Top5**：{s_top15}")
+
+        s_handoff = evaluate_old_broker_handoff(
+            r, micro_dfs["動能集中度"], micro_dfs["Top15分點"], code, max_brokers=5
+        )
+        if s_handoff:
+            lines.append(f"- **老主力換手檢核**：{s_handoff}")
 
         s_trend = fmt_trends_latest5(micro_dfs["趨勢斜率"], code)
         if s_trend:
