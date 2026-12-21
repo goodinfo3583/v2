@@ -32,14 +32,18 @@ B00_HISTORY_DAYS = 15        # 大盤與期權歷史總表保留近幾個交易�
 HANDOFF_MIN_ABSORB_RATIO = 1.5   # 新主力 1D/5D 承接張數須 ≥ 老主力倒貨張數的倍數
 HANDOFF_MAX_DAYTRADE_PCT = 40.0  # 排除隔日沖假接盤上限 (%)
 HANDOFF_MAX_DUMPERS      = 2     # Top5 倒貨老主力上限（≥3 家視為集體出貨）
+# ======================== 新增一行 ========================
+HANDOFF_MAX_PLEDGE_PCT   = 50.0  # 董監質押比紅線 (%)，達標禁止豁免
 
 # 指標基準 ETF（固定列進資金風向儀表板細部清單）
+# ======================== 替換區塊開始 ========================
 BENCHMARK_ETFS = [
     "0050", "006208", "00631L", "00675L", "00632R", "00676R",
     "00679B", "00687B", "00680L", "00937B", "00720B", "00751B",
     "0056", "00878", "00919", "00929",
-    "0052", "00881", "00891", "00830", "00757", "00708L","00652"
+    "0052", "00881", "00891", "00830", "00757", "00708L", "00652"
 ]
+# ======================== 替換區塊結束 ========================
 
 
 def find_latest_file(folders: list[Path], pattern: str) -> Path:
@@ -171,6 +175,7 @@ def fmt_val(v, suffix: str = "", decimals: int = 2, default: str = "-") -> str:
         return str(v).strip()
 
 
+# ======================== 上文（保留不動） ========================
 def valid_str(v) -> bool:
     if pd.isna(v):
         return False
@@ -179,6 +184,58 @@ def valid_str(v) -> bool:
         "", "-", "nan", "None",
         "⚪ 榜外/無資料", "⚪ 榜外無動靜", "⚪ 無明顯軌跡", "⚪ 無連續動作", "⚪ 無鉅額交易"
     )
+
+# ======================== 新增區塊開始 ========================
+def fmt_signed_pct(v, decimals: int = 2, default: str = "-") -> str:
+    if pd.isna(v) or str(v).strip() in ("", "-", "nan", "None"):
+        return default
+    try:
+        num = float(str(v).replace(",", "").replace("%", "").strip())
+        if num == 0:
+            return f"0.{'0' * decimals}%" if decimals > 0 else "0%"
+        return f"{num:+,.{decimals}f}%"
+    except ValueError:
+        return str(v).strip()
+
+
+def get_daytrade_pct(df_mom: pd.DataFrame, code: str):
+    if df_mom.empty or "stock_code" not in df_mom.columns or "隔日沖污染度(%)" not in df_mom.columns:
+        return None
+    sub = df_mom[df_mom["stock_code"] == code]
+    if sub.empty:
+        return None
+    raw = str(sub.iloc[0].get("隔日沖污染度(%)", "")).replace(",", "").replace("%", "").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+# ======================== 替換區塊開始 ========================
+def eval_vol_warmup_chip_flag(row, daytrade_pct=None) -> str:
+    """純觀察防偽註記：僅對 B0_量能升溫狀態 != '-' 的標的檢核籌碼疑慮"""
+    st = get_clean(row, "B0_量能升溫狀態", "-")
+    if not valid_str(st):
+        return "-"
+
+    risks = []
+    b1_neg = get_clean(row, "B1_負向上榜區塊", "")
+    if all(k in b1_neg for k in ("5日衰退", "20日衰退", "60日衰退", "120日衰退")):
+        risks.append("B1全期衰退")
+    if get_clean(row, "B4_套牢_融資大增", "") == "✔️":
+        risks.append("套牢:融資大增")
+
+    has_dt = daytrade_pct is not None and pd.notna(daytrade_pct)
+    if has_dt and daytrade_pct > HANDOFF_MAX_DAYTRADE_PCT:
+        risks.append(f"隔日沖{daytrade_pct:.1f}%")
+
+    if risks:
+        return f"⚠️疑假升溫({'、'.join(risks)})"
+    if ("轉弱" in st) or ("縮量整理" in st):
+        return "⚠️整理/轉弱待觀察"
+    return "✅未見全衰/融資套牢/隔日沖" if has_dt else "✅未見全衰/融資套牢"
+# ======================== 替換區塊結束 ========================
+# ======================== 新增區塊結束 ========================
 
 
 # ==========================================
@@ -583,11 +640,15 @@ def evaluate_old_broker_handoff(
             broker_diff = to_float(mr.get("買賣家數差"))
             daytrade = to_float(mr.get("隔日沖污染度(%)"))
 
-    # 讀取價格與信用欄位
+    # ======================== 上文（保留不動） ========================
     close_px = to_float(stk_row.get("成交"))
     chg_pct = to_float(stk_row.get("漲跌幅"))
     ma5_px = to_float(stk_row.get("5日均價"))
     margin_dyn = get_clean(stk_row, "B4_融資動態", "")
+    # ======================== 新增讀取 B7 欄位 ========================
+    pledge_pct = to_float(stk_row.get("B7_最新質押比(%)"))
+    pledge_dyn = get_clean(stk_row, "B7_質押動態", "")
+    dir_dyn = get_clean(stk_row, "B7_董監持股動態", "")
 
     reasons = []
 
@@ -632,6 +693,7 @@ def evaluate_old_broker_handoff(
     if "散戶大舉進場" in margin_dyn:
         reasons.append("融資散戶大舉進場")
 
+    # ======================== 上文（保留不動） ========================
     # 條件 5：當日收紅或守穩 5MA
     price_ok = (
         (chg_pct is not None and chg_pct >= 0) or
@@ -639,6 +701,16 @@ def evaluate_old_broker_handoff(
     )
     if not price_ok:
         reasons.append("收黑且破5MA")
+
+    # ======================== 新增條件 6 開始 ========================
+    # 條件 6：B7 質押與董監紅線護欄（高質押、質押暴增、董監大減一律禁止豁免）
+    if pledge_pct is not None and pledge_pct >= HANDOFF_MAX_PLEDGE_PCT:
+        reasons.append(f"質押比過高({pledge_pct:.1f}%)≥{HANDOFF_MAX_PLEDGE_PCT:.0f}%")
+    if "暴增" in pledge_dyn:
+        reasons.append("質押暴增")
+    if "大減" in dir_dyn:
+        reasons.append("董監持股大減")
+    # ======================== 新增條件 6 結束 ========================
 
     r1_str = f"{ratio_1d:.1f}x" if ratio_1d != float("inf") else "∞"
     r5_str = f"{ratio_5d:.1f}x" if ratio_5d != float("inf") else "∞"
@@ -701,6 +773,7 @@ def build_stock_battle_cards(
         lines.append(f"### {code} {name}｜收盤 `{get_clean(r, '成交')}` (`{get_clean(r, '漲跌幅')}%`)｜預篩分數 `{r['_score']:.0f}`")
         lines.append(f"- **共振標籤**：{r['_tags']}")
 
+        # ======================== 替換區塊開始 ========================
         b0_parts = [
             f"成交額 `{fmt_val(r['今日成交額(萬)'], '萬', 0)}` (日變動 `{get_clean(r, '成交金額日變化率(%)')}%`)",
             f"量價 `{get_clean(r, 'B0_量價狀態')}`",
@@ -709,9 +782,21 @@ def build_stock_battle_cards(
             f"均價(5/20/60D) `{get_clean(r, '5日均價')}/{get_clean(r, '20日均價')}/{get_clean(r, '60日均價')}`",
             f"爆發倍數(5/20D) `{get_clean(r, '5日爆發倍數')}x/{get_clean(r, '20日爆發倍數')}x`"
         ]
+
+        # 新增：10日均額_5日斜率(%) ＋ 量能升溫與籌碼防偽標籤（不動 _score）
+        slope10_str = fmt_signed_pct(get_clean(r, "10日均額_5日斜率(%)", "-"))
+        if slope10_str != "-":
+            b0_parts.append(f"10D均額5日斜率 `{slope10_str}`")
+        warmup_st = get_clean(r, "B0_量能升溫狀態", "-")
+        if valid_str(warmup_st):
+            dt_pct = get_daytrade_pct(micro_dfs["動能集中度"], code)
+            chip_flag = eval_vol_warmup_chip_flag(r, daytrade_pct=dt_pct)
+            b0_parts.append(f"量能升溫 `{warmup_st}｜{chip_flag}`")
+
         if valid_str(r.get("B0_特殊型態")):
             b0_parts.insert(0, f"特殊型態 `{get_clean(r, 'B0_特殊型態')}`")
         lines.append(f"- **B0 價量結構**：{'｜'.join(b0_parts)}")
+        # ======================== 替換區塊結束 ========================
 
         b1_parts = [
             f"當日買賣超(外/投/自/合) `{get_clean(r, 'B1_外資買賣超張數', '0')}/{get_clean(r, 'B1_投信買賣超張數', '0')}/{get_clean(r, 'B1_自營買賣超張數', '0')}/{get_clean(r, 'B1_合計買賣超張數', '0')}張`",
@@ -805,10 +890,11 @@ def build_stock_battle_cards(
 
 # ==========================================
 # 5. 模組 C：全市場個股精簡檢索表 (.txt)
-# ==========================================
+# ======================== 替換區塊開始 ========================
 CORE_SLIM_COLS = [
     "stock_code", "stock_name", "成交", "漲跌幅", "今日成交額(萬)",
     "B0_量價狀態", "B0_特殊型態", "B0_相對大盤強弱", "資金延續趨勢",
+    "10日均額_5日斜率(%)", "B0_量能升溫狀態", "B0_升溫籌碼檢核",
     "5日均價", "20日均價", "60日均價", "5日爆發倍數",
     "B1_正向上榜區塊", "B1_負向上榜區塊", "B1_外資買賣超張數", "B1_投信買賣超張數",
     "B1_合計買賣超張數", "B1_總法人持股(%)", "B1_法人軌跡動態",
@@ -822,11 +908,13 @@ def build_slim_market_table(df_stk: pd.DataFrame, out_path: Path):
     df = df_stk.copy()
     df["_amt"] = to_num(df["今日成交額(萬)"]).fillna(0)
     df = df[(df["_amt"] >= MIN_TURNOVER_WAN) | (df["stock_code"].isin(WATCHLIST))]
+    if "B0_量能升溫狀態" in df.columns:
+        df["B0_升溫籌碼檢核"] = [eval_vol_warmup_chip_flag(r) for _, r in df.iterrows()]
     keep_cols = [c for c in CORE_SLIM_COLS if c in df.columns]
     df_out = df.sort_values("_amt", ascending=False)[keep_cols]
     df_out.to_csv(out_path, sep="\t", index=False, encoding="utf-8-sig")
     print(f"[完成] {out_path.name}（保留 {len(df_out)} 檔活躍個股 × {len(keep_cols)} 欄）")
-
+# ======================== 替換區塊結束 ========================
 
 # ==========================================
 # 6. 主執行流程

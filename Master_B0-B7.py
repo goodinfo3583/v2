@@ -427,22 +427,92 @@ def process_b0_features(DATA_DIR, OUTPUT_DIR):
     status_map = {"放量大漲":"🚀 放量大漲", "縮量大漲":"🔒 縮量大漲", "平量大漲":"✈️ 平量大漲", "縮量價升":"📈 價升量縮", "放量滯漲":"⚠️ 放量滯漲", "平量滯漲":"⏸ 平量滯漲", "縮量小跌":"📉 縮量小跌", "放量小跌":"🛡️ 放量小跌", "平量小跌":"🥀 平量價縮", "縮量大跌":"☠ 縮量大跌", "放量大跌":"🩸 放量大跌", "平量大跌":"🕳 平量大跌"}
     df_today['B0_量價狀態'] = pd.Series(v_s + p_s).map(status_map).fillna("⚖ 溫和震盪整理").values
 
+    # ======================== 上文（保留不動） ========================
     t_amt, m5, m10, m20 = df_today['今日成交額(萬)'].fillna(0), df_today['5日均額(萬)'].fillna(0), df_today['10日均額(萬)'].fillna(0), df_today['20日均額(萬)'].fillna(0)
     v = (m5 > 0) & (m10 > 0) & (m20 > 0)
     df_today['資金延續趨勢'] = np.select([v & (m5 > m10) & (m10 > m20), v & (t_amt > m5) & (m5 <= m10), v & (m5 < m10) & (m10 < m20), v], ["🔥 資金湧入", "⚡ 單日點火", "💧 資金退潮", "⚖️ 震盪換手"], default="⚪ 資料不足")
+
+    # ======================== 替換區塊開始 ========================
+    # 🎯 新增：5日前10日均額(萬)、10日均額_5日斜率(%) 與 B0_量能升溫狀態（純觀察標籤，不動評分）
+    # combined_df 已依 stock_code 升冪、trade_date 降冪排序且去重；
+    # 對有參與 latest_date 交易的個股，cumcount() 5~14 即為「5 個交易日前的 10 日視窗」
+    _row_idx = combined_df.groupby('stock_code', sort=False).cumcount()
+    _win_prev5 = combined_df[(_row_idx >= 5) & (_row_idx < 15)]
+    m10_prev5 = (
+        _win_prev5.groupby('stock_code', sort=False)
+        .agg(
+            **{
+                '5日前10日均額(萬)': ('成交額_num', 'mean'),
+                '_cnt_prev5': ('trade_date', 'count'),
+            }
+        )
+        .reset_index()
+    )
+    m10_prev5.loc[m10_prev5['_cnt_prev5'] != 10, '5日前10日均額(萬)'] = np.nan
+    m10_prev5['5日前10日均額(萬)'] = m10_prev5['5日前10日均額(萬)'] * 100
+    df_today = df_today.merge(m10_prev5[['stock_code', '5日前10日均額(萬)']], on='stock_code', how='left')
+
+    # ======================== 替換區塊開始 ========================
+    _prev5_safe = df_today['5日前10日均額(萬)'].where(df_today['5日前10日均額(萬)'] > 0)
+    df_today['10日均額_5日斜率(%)'] = (
+        ((df_today['10日均額(萬)'] / _prev5_safe) - 1) * 100
+    ).round(2)
+
+    # 純量價版升溫標籤（加 t_amt >= 1500 萬排除冷門雜訊；
+    # 拆開 _mult5 >= 1.0 與 < 1.0，避免縮量回測/窒息量被誤判成「放量轉弱」）
+    _v5 = df_today['5日均量(張)'].fillna(0)
+    _v10 = df_today['10日均量(張)'].fillna(0)
+    _close = df_today['成交']
+    _p10 = df_today['10日均價']
+    _pct = df_today['漲跌幅'].fillna(0)
+    _mult5 = df_today['5日爆發倍數'].fillna(0)
+    _slope10 = df_today['10日均額_5日斜率(%)']
+
+    _base_ok = (
+        (t_amt >= 1500)
+        & v & (m5 > m10) & (m10 > m20)
+        & (_slope10.fillna(0) > 0)
+        & (_v5 > _v10)
+    )
+    _price_ok = _close.notna() & _p10.notna() & (_close.fillna(0) >= _p10.fillna(0)) & (_pct >= 0)
+
+    df_today['B0_量能升溫狀態'] = np.select(
+        [
+            _base_ok & _price_ok & (_mult5 >= 1.2) & (_mult5 <= 2.0),
+            _base_ok & _price_ok & (_mult5 > 2.0),
+            _base_ok & _price_ok & (_mult5 < 1.2),
+            _base_ok & (~_price_ok) & (_mult5 >= 1.0),
+            _base_ok & (~_price_ok) & (_mult5 < 1.0),
+        ],
+        [
+            "🌡️ 溫和放量升溫",
+            "🔥 放量過熱 (防隔日沖)",
+            "🟡 均量墊高 (待補量)",
+            "⚠️ 放量轉弱 (防出貨)",
+            "🧊 縮量整理 (未站10MA/收黑)",
+        ],
+        default="-"
+    )
+    # ======================== 替換區塊結束 ========================
 
     lite_history = combined_df[['stock_code', 'trade_date', '漲跌幅']].copy()
     lite_history = lite_history.rename(columns={'stock_code': '統一代號', 'trade_date': '標準日期'})
     lite_history.to_parquet(os.path.join(OUTPUT_DIR, "B0_lite_history.parquet"), index=False)
     lite_history.to_csv(os.path.join(OUTPUT_DIR, "B0_lite_history.csv"), index=False, encoding='utf-8-sig')
     print(" └─ 🏆 已同步產出前端專用的 B0_lite_history 檔案")
-    
-    base_cols = ['stock_code', 'stock_name', 'trade_date', '成交', '漲跌幅', 'PER', 'PBR', '成交張數_num', '今日成交額(萬)', '成交金額日變化率(%)', 'B0_量價狀態', 'B0_特殊型態', '資金延續趨勢']
+
+    base_cols = [
+        'stock_code', 'stock_name', 'trade_date', '成交', '漲跌幅', 'PER', 'PBR',
+        '成交張數_num', '今日成交額(萬)', '成交金額日變化率(%)',
+        'B0_量價狀態', 'B0_特殊型態', '資金延續趨勢',
+        '5日前10日均額(萬)', '10日均額_5日斜率(%)', 'B0_量能升溫狀態',
+    ]
+    # ======================== 替換區塊結束 ========================
+
     dynamic_cols = []
     for p in periods: dynamic_cols.extend([f'{p}日均價', f'{p}日均額(萬)', f'{p}日均量(張)', f'較{p}日均額增加(萬)', f'{p}日爆發倍數'])
         
     return df_today[[c for c in (base_cols + dynamic_cols) if c in df_today.columns]].copy(), target_date
-
 # ==========================================
 # 模組二：B1 法人軌跡與籌碼結構運算 (嚴格對齊時間與防呆相減)
 # ==========================================
