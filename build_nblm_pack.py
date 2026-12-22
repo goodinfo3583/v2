@@ -32,8 +32,16 @@ B00_HISTORY_DAYS = 15        # 大盤與期權歷史總表保留近幾個交易�
 HANDOFF_MIN_ABSORB_RATIO = 1.5   # 新主力 1D/5D 承接張數須 ≥ 老主力倒貨張數的倍數
 HANDOFF_MAX_DAYTRADE_PCT = 40.0  # 排除隔日沖假接盤上限 (%)
 HANDOFF_MAX_DUMPERS      = 2     # Top5 倒貨老主力上限（≥3 家視為集體出貨）
-# ======================== 新增一行 ========================
+# ======================== 上文（保留不動） ========================
 HANDOFF_MAX_PLEDGE_PCT   = 50.0  # 董監質押比紅線 (%)，達標禁止豁免
+
+# ======================== 新增區塊開始 ========================
+# 同分點「底倉厚利／洗盤空間」檢核門檻（純風險提示，不動評分）
+CUSHION_DEEP_RATIO      = 3.0   # 情境1：底倉(20D/60D)張數 ≥ 短線張數倍數
+CUSHION_DEEP_GAP_PCT    = 5.0   # 情境1：短線均價高於底倉均價門檻 (%)
+CUSHION_WIDE_PROFIT_PCT = 15.0  # 情境2：收盤高於重倉底倉均價門檻 (%)
+CUSHION_WIDE_GAP_PCT    = 8.0   # 情境2：短線均價高於重倉底倉均價門檻 (%)
+# ======================== 新增區塊結束 ========================
 
 # 指標基準 ETF（固定列進資金風向儀表板細部清單）
 # ======================== 替換區塊開始 ========================
@@ -729,6 +737,105 @@ def evaluate_old_broker_handoff(
     return f"`{fail_tag}`｜{dump_str} vs {absorb_str}｜未達標：{'、'.join(reasons)}"
 
 
+# ======================== 新增函式開始 ========================
+def evaluate_broker_cost_cushion(
+    stk_row: pd.Series,
+    df_top15: pd.DataFrame,
+    code: str,
+    max_brokers: int = 5
+) -> str:
+    """
+    檢核 Top5 同一家券商是否存在「短線小額加碼、20D/60D 低成本重倉」或「重倉已大幅拉開獲利」，
+    提醒切勿將 1D/5D 均價誤判為跌不破的吃豆腐鐵板。
+    """
+    if df_top15.empty or "stock_code" not in df_top15.columns:
+        return ""
+    sub_top5 = df_top15[df_top15["stock_code"] == code].head(max_brokers)
+    if sub_top5.empty:
+        return ""
+
+    close_px = to_float(stk_row.get("成交"))
+    if close_px is None or close_px <= 0:
+        return ""
+
+    deep_hits = []   # 情境1：厚利底倉(短線微加碼)
+    wide_hits = []   # 情境2：重倉已拉開獲利(防洗盤)
+    tight_hits = []  # 對照：短長成本緊貼(真防守)
+
+    for _, br in sub_top5.iterrows():
+        bn = get_clean(br, "broker_name")
+        dyn = get_clean(br, "分點動態", "")
+        if "老主力倒貨" in dyn:
+            continue  # 倒貨由 evaluate_old_broker_handoff 處理
+
+        n1, p1 = to_float(br.get("1日(張)"), 0.0), to_float(br.get("1日均價"))
+        n5, p5 = to_float(br.get("5日(張)"), 0.0), to_float(br.get("5日均價"))
+        n20, p20 = to_float(br.get("20日(張)"), 0.0), to_float(br.get("20日均價"))
+        n60, p60 = to_float(br.get("60日(張)"), 0.0), to_float(br.get("60日均價"))
+
+        # 優先取 5D 作為短線成本基準；若 5D 無正買超但 1D 有正買超，退回比對 1D
+        if n5 > 0 and p5 is not None and p5 > 0:
+            s_lbl, s_lots, s_px = "5D", n5, p5
+        elif n1 > 0 and p1 is not None and p1 > 0:
+            s_lbl, s_lots, s_px = "1D", n1, p1
+        else:
+            continue
+
+        # 從 20D / 60D 找出有效且有獲利空間的底倉（收盤 > 底倉均價）
+        candidates = []
+        for b_lbl, b_lots, b_px in (("20D", n20, p20), ("60D", n60, p60)):
+            if b_lots > 0 and b_px is not None and b_px > 0 and close_px > b_px:
+                ratio = b_lots / s_lots
+                gap_pct = (s_px - b_px) / b_px * 100.0
+                profit_pct = (close_px - b_px) / b_px * 100.0
+                candidates.append((b_lbl, b_lots, b_px, ratio, gap_pct, profit_pct))
+
+        if not candidates:
+            continue
+
+        # 情境1：底倉 ≥ 3 倍短線 且 短線均價高出底倉 ≥ 5%（優先取底倉倍數最大者）
+        c1 = [c for c in candidates if c[3] >= CUSHION_DEEP_RATIO and c[4] >= CUSHION_DEEP_GAP_PCT]
+        if c1:
+            best = max(c1, key=lambda x: (x[3], x[4]))
+            deep_hits.append((
+                best[1],
+                f"**{bn}**({s_lbl}均`{s_px:.2f}`→{best[0]}底倉`{best[2]:.2f}`｜{best[3]:.1f}x｜現價獲利`+{best[5]:.1f}%`)"
+            ))
+            continue
+
+        # 情境2：重倉(底倉 ≥ 短線) 且 底倉獲利 ≥ 15% 且 短線高出底倉 ≥ 8%
+        c2 = [c for c in candidates if c[3] >= 1.0 and c[5] >= CUSHION_WIDE_PROFIT_PCT and c[4] >= CUSHION_WIDE_GAP_PCT]
+        if c2:
+            best = max(c2, key=lambda x: (x[5], x[1]))
+            wide_hits.append((
+                best[1],
+                f"**{bn}**({s_lbl}均`{s_px:.2f}`→{best[0]}底倉`{best[2]:.2f}`｜{best[3]:.1f}x｜現價獲利`+{best[5]:.1f}%`)"
+            ))
+            continue
+
+        # 對照：短線即是重倉（5D ≥ 50% 之 20D）且 5D/20D 均價差距 ≤ 3%
+        if s_lbl == "5D" and n20 > 0 and p20 is not None and p20 > 0:
+            if (n5 >= n20 * 0.5) and (abs(p5 - p20) / p20 * 100.0 <= 3.0):
+                tight_hits.append((n5, f"**{bn}**(5D`{p5:.2f}`/20D`{p20:.2f}`)"))
+
+    if deep_hits or wide_hits:
+        parts = []
+        if deep_hits:
+            deep_hits.sort(key=lambda x: x[0], reverse=True)
+            parts.append("`⚠️ 厚利底倉(短線微加碼，勿當鐵板)`：" + " ； ".join(x[1] for x in deep_hits[:3]))
+        if wide_hits:
+            wide_hits.sort(key=lambda x: x[0], reverse=True)
+            parts.append("`⚡ 重倉獲利拉開(防高檔洗盤)`：" + " ； ".join(x[1] for x in wide_hits[:2]))
+        parts.append("👉 吃豆腐防線應下修至 20D/60D 底倉或 5MA/20MA")
+        return "｜".join(parts)
+
+    if tight_hits:
+        tight_hits.sort(key=lambda x: x[0], reverse=True)
+        return "`🧱 短長成本貼合(防守意願較高)`：" + " ； ".join(x[1] for x in tight_hits[:2])
+
+    return ""
+# ======================== 新增函式結束 ========================
+
 def fmt_trends_latest5(df_trends: pd.DataFrame, code: str) -> str:
     if df_trends.empty or "stock_code" not in df_trends.columns:
         return ""
@@ -872,12 +979,20 @@ def build_stock_battle_cards(
         if s_top15:
             lines.append(f"- **關鍵分點 Top5**：{s_top15}")
 
+        # ======================== 上文（保留不動） ========================
         s_handoff = evaluate_old_broker_handoff(
             r, micro_dfs["動能集中度"], micro_dfs["Top15分點"], code, max_brokers=5
         )
         if s_handoff:
             lines.append(f"- **老主力換手檢核**：{s_handoff}")
 
+        # ======================== 新增區塊開始 ========================
+        s_cushion = evaluate_broker_cost_cushion(
+            r, micro_dfs["Top15分點"], code, max_brokers=5
+        )
+        if s_cushion:
+            lines.append(f"- **底倉厚利與洗盤檢核**：{s_cushion}")
+        # ======================== 新增區塊結束 ========================
         s_trend = fmt_trends_latest5(micro_dfs["趨勢斜率"], code)
         if s_trend:
             lines.append(f"- **近5日籌碼軌跡**：{s_trend}")
