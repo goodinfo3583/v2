@@ -781,6 +781,10 @@ def evaluate_broker_cost_cushion(
         else:
             continue
 
+        # 過濾短線買超金額不足 300 萬的零頭雜訊（避免 1~20 張算出數百倍誤報）
+        if s_lots * s_px < 3000:
+            continue
+
         # 從 20D / 60D 找出有效且有獲利空間的底倉（收盤 > 底倉均價）
         candidates = []
         for b_lbl, b_lots, b_px in (("20D", n20, p20), ("60D", n60, p60)):
