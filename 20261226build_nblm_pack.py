@@ -7,6 +7,7 @@ v2.2 新增：老主力倒貨自動「良性換手檢核」，區分新主力接
 """
 
 import io
+import math
 import re
 import traceback
 from pathlib import Path
@@ -42,6 +43,25 @@ CUSHION_DEEP_GAP_PCT    = 5.0   # 情境1：短線均價高於底倉均價門檻
 CUSHION_WIDE_PROFIT_PCT = 15.0  # 情境2：收盤高於重倉底倉均價門檻 (%)
 CUSHION_WIDE_GAP_PCT    = 8.0   # 情境2：短線均價高於重倉底倉均價門檻 (%)
 # ======================== 新增區塊結束 ========================
+# ======================== [v2.3 第一階段] 新增參數開始 ========================
+# 1. 斥資金額真金門檻（過濾縮量假集中）
+CAP_MIN_1D_YI          = 0.30   # 1D 主力淨買斥資門檻 (億)
+CAP_MIN_5D_YI          = 1.00   # 5D 主力淨買斥資門檻 (億)
+
+# 2. ETF 換股盤與投信收尾警戒門檻
+ETF_HIST_LOOKBACK      = 5      # 回溯幾個交易日讀取投信/外資歷史
+ETF_TRUST_MIN_LOTS     = 1000   # 單日投信大量買超門檻 (張)
+ETF_TAIL_DROP_RATIO    = 0.75   # 投信單日買超 < 前3日均 75% 觸發收尾警戒
+ETF_EXEC_HQ_BROKERS    = {      # 常見被動型 ETF 執行總公司分點（排除區域隔日沖分點）
+    "元大", "凱基", "群益", "統一", "國泰綜合", "富邦",
+    "永豐金", "華南永昌", "中國信託", "兆豐", "大和國泰", "第一金證", "第一金證券"
+}
+
+# 3. Python 預算動態防守與斷路參數
+DYNAMIC_BIAS20_TRIGGER = 12.0   # 20MA 正乖離 ≥ 12% 強制升檔守 5MA
+CIRCUIT_BREAKER_MULT   = 0.983  # 盤中 50% 緊急斷路乘數
+# ======================== [v2.3 第一階段] 新增參數結束 ========================
+
 
 # 指標基準 ETF（固定列進資金風向儀表板細部清單）
 # ======================== 上文（保留不動） ========================
@@ -854,7 +874,447 @@ def evaluate_broker_cost_cushion(
 
     return ""
 # ======================== 新增函式結束 ========================
+# ======================== [v2.3 第一階段] 核心模組開始 ========================
+def floor_tw_tick(price: float) -> float:
+    """依台股升降單位向下取整至最近合法檔位"""
+    if price is None or pd.isna(price) or price <= 0:
+        return 0.0
+    if price < 10:
+        tick, dec = 0.01, 2
+    elif price < 50:
+        tick, dec = 0.05, 2
+    elif price < 100:
+        tick, dec = 0.1, 1
+    elif price < 500:
+        tick, dec = 0.5, 1
+    elif price < 1000:
+        tick, dec = 1.0, 0
+    else:
+        tick, dec = 5.0, 0
+    return round(math.floor(price / tick + 1e-9) * tick, dec)
 
+
+def fmt_px(p: float) -> str:
+    """依台股價格區間輸出對應小數位"""
+    if p is None or p <= 0:
+        return "-"
+    if p >= 500:
+        return f"{p:,.0f}"
+    if p >= 50:
+        return f"{p:,.1f}"
+    return f"{p:,.2f}"
+
+
+def fmt_yi(yi: float) -> str:
+    """金額自動切換億/萬"""
+    if yi is None or pd.isna(yi):
+        return "-"
+    if abs(yi) >= 0.1:
+        return f"{yi:+.2f}億"
+    return f"{yi * 10000:+.0f}萬"
+
+
+def _calc_avg20_turnover_yi(stk_row: pd.Series) -> float:
+    """取得或反推 20 日均成交額 (億)，作為分點痛點倍數分母"""
+    avg20_wan = to_float(stk_row.get("20日均成交額(萬)"))
+    if avg20_wan is not None and avg20_wan > 0:
+        return avg20_wan / 10000.0
+    amt_wan = to_float(stk_row.get("今日成交額(萬)"), 0.0)
+    burst20 = to_float(stk_row.get("20日爆發倍數"))
+    if amt_wan > 0 and burst20 is not None and burst20 > 0:
+        return (amt_wan / burst20) / 10000.0
+    return (amt_wan / 10000.0) if amt_wan > 0 else 0.0
+
+
+def load_recent_inst_history(
+    master_dir: Path,
+    out_dir: Path,
+    trade_date: str,
+    df_today_stk: pd.DataFrame | None = None,
+    lookback: int = ETF_HIST_LOOKBACK,
+) -> dict[str, dict[str, list[int]]]:
+    """
+    自動從 MASTER_DIR 歷史主檔與 OUT_DIR 的 03 精簡表載入近 N 日投信/外資買賣超，
+    供 ETF 換股收尾偵測使用（不影響既有讀檔速度，僅讀 3 欄）。
+    """
+    date_to_file: dict[str, Path] = {}
+
+    if master_dir.exists():
+        for p in sorted(master_dir.glob("*master_features_AI*")):
+            m = re.search(r"(\d{8})", p.name)
+            if m and (not trade_date.isdigit() or m.group(1) < trade_date):
+                date_to_file[m.group(1)] = p
+
+    if out_dir.exists():
+        for p in sorted(out_dir.glob("*_03_全市場個股精簡檢索表.txt")):
+            m = re.search(r"(\d{8})", p.name)
+            if m and m.group(1) not in date_to_file and (not trade_date.isdigit() or m.group(1) < trade_date):
+                date_to_file[m.group(1)] = p
+
+    hist_dates = sorted(date_to_file.keys())[-(lookback - 1):] if lookback > 1 else []
+    daily_maps: list[dict[str, tuple[int, int]]] = []
+    all_codes: set[str] = set()
+
+    for dt in hist_dates:
+        p = date_to_file[dt]
+        df_day = pd.DataFrame()
+        for enc in ("utf-8-sig", "utf-8", "cp950"):
+            try:
+                with open(p, "r", encoding=enc) as f:
+                    first = f.readline()
+                sep = "\t" if first.count("\t") > first.count(",") else ","
+                df_day = pd.read_csv(
+                    p, sep=sep, dtype=str, encoding=enc,
+                    usecols=lambda c: c.strip() in {"stock_code", "代號", "股票代號", "B1_投信買賣超張數", "B1_外資買賣超張數"},
+                    low_memory=False
+                )
+                break
+            except Exception:
+                continue
+        if df_day.empty:
+            continue
+
+        df_day.columns = [c.strip() for c in df_day.columns]
+        for col in ("代號", "股票代號"):
+            if col in df_day.columns and "stock_code" not in df_day.columns:
+                df_day = df_day.rename(columns={col: "stock_code"})
+        if "stock_code" not in df_day.columns:
+            continue
+
+        day_dict: dict[str, tuple[int, int]] = {}
+        for _, r in df_day.iterrows():
+            code = str(r.get("stock_code", "")).strip()
+            if not code:
+                continue
+            t_v = int(round(to_float(r.get("B1_投信買賣超張數"), 0.0)))
+            f_v = int(round(to_float(r.get("B1_外資買賣超張數"), 0.0)))
+            day_dict[code] = (t_v, f_v)
+            all_codes.add(code)
+        daily_maps.append(day_dict)
+
+    # 併入今日已載入的 df_today_stk，確保最後一筆必為今日最新值
+    if df_today_stk is not None and not df_today_stk.empty:
+        today_dict: dict[str, tuple[int, int]] = {}
+        for _, r in df_today_stk.iterrows():
+            code = str(r.get("stock_code", "")).strip()
+            if not code:
+                continue
+            t_v = int(round(to_float(r.get("B1_投信買賣超張數"), 0.0)))
+            f_v = int(round(to_float(r.get("B1_外資買賣超張數"), 0.0)))
+            today_dict[code] = (t_v, f_v)
+            all_codes.add(code)
+        daily_maps.append(today_dict)
+
+    if daily_maps:
+        date_span = f"{hist_dates[0]}~{trade_date}" if hist_dates else trade_date
+        print(f"  ✓ 載入近 {len(daily_maps)} 日投信/外資歷史（{date_span}）供 ETF 換股收尾偵測")
+
+    history: dict[str, dict[str, list[int]]] = {}
+    for code in all_codes:
+        history[code] = {
+            "trust": [dm.get(code, (0, 0))[0] for dm in daily_maps],
+            "foreign": [dm.get(code, (0, 0))[1] for dm in daily_maps],
+        }
+    return history
+
+
+def evaluate_capital_commitment(
+    stk_row: pd.Series,
+    df_mom: pd.DataFrame,
+    df_top15: pd.DataFrame,
+    code: str,
+    max_brokers: int = 5,
+) -> str:
+    """
+    計算單點斥資金額、痛點倍數 (20D斥資 ÷ 20日均成交額)、新舊資金比 (5D÷60D) 與 Top5 資金加權防線。
+    """
+    close_px = to_float(stk_row.get("成交"), 0.0)
+    avg20_yi = _calc_avg20_turnover_yi(stk_row)
+    parts = []
+
+    # 1. 整體主力 1D / 5D 淨買斥資與真金門檻檢核
+    if not df_mom.empty and "stock_code" in df_mom.columns and close_px > 0:
+        sub_m = df_mom[df_mom["stock_code"] == code]
+        if not sub_m.empty:
+            mr = sub_m.iloc[0]
+            n1 = to_float(mr.get("net_buy"), 0.0)
+            n5 = to_float(mr.get("5d_net"), 0.0)
+            c1_conc = to_float(mr.get("1d_conc"), 0.0)
+            c5_conc = to_float(mr.get("5d_conc"), 0.0)
+            amt1_yi = n1 * close_px / 100_000.0
+            amt5_yi = n5 * close_px / 100_000.0
+            cap_flag = ""
+            if (c1_conc >= 10.0 or c5_conc >= 10.0) and (amt1_yi < CAP_MIN_1D_YI and amt5_yi < CAP_MIN_5D_YI):
+                cap_flag = " ⚠️低金量假集中"
+            elif amt1_yi >= CAP_MIN_1D_YI or amt5_yi >= CAP_MIN_5D_YI:
+                cap_flag = " ✅真金達標"
+            parts.append(f"主力淨斥資(1D/5D) `{fmt_yi(amt1_yi)} / {fmt_yi(amt5_yi)}`{cap_flag}")
+
+    # 2. Top5 單點斥資、痛點倍數、新舊資金比與資金加權共識防線
+    if not df_top15.empty and "stock_code" in df_top15.columns:
+        sub_top5 = df_top15[df_top15["stock_code"] == code].head(max_brokers)
+        if not sub_top5.empty:
+            w5_num = w5_den = 0.0
+            w20_num = w20_den = 0.0
+            broker_tags = []
+
+            for _, br in sub_top5.iterrows():
+                bn = get_clean(br, "broker_name")
+                n5, p5 = to_float(br.get("5日(張)"), 0.0), to_float(br.get("5日均價"), 0.0)
+                n20, p20 = to_float(br.get("20日(張)"), 0.0), to_float(br.get("20日均價"), 0.0)
+                n60, p60 = to_float(br.get("60日(張)"), 0.0), to_float(br.get("60日均價"), 0.0)
+
+                amt5_yi = (n5 * p5 / 100_000.0) if (n5 > 0 and p5 > 0) else 0.0
+                amt20_yi = (n20 * p20 / 100_000.0) if (n20 > 0 and p20 > 0) else 0.0
+                amt60_yi = (n60 * p60 / 100_000.0) if (n60 > 0 and p60 > 0) else 0.0
+
+                if amt5_yi > 0:
+                    w5_num += amt5_yi * p5
+                    w5_den += amt5_yi
+                if amt20_yi > 0:
+                    w20_num += amt20_yi * p20
+                    w20_den += amt20_yi
+
+                # ======================== 上文（保留不動） ========================
+                if amt20_yi > 0 or amt5_yi > 0:
+                    pain20 = (amt20_yi / avg20_yi) if avg20_yi > 0 else 0.0
+                    # ======================== 替換區塊開始 ========================
+                    if amt60_yi > 0 and amt5_yi > 0:
+                        ratio_no = amt5_yi / amt60_yi * 100.0
+                        no_str = "/翻多新倉" if ratio_no > 120.0 else f"/新舊{ratio_no:.0f}%"
+                    else:
+                        no_str = ""
+                    # ======================== 替換區塊結束 ========================
+                    # ======================== 下文（保留不動） ========================
+                    broker_tags.append((
+                        max(amt20_yi, amt5_yi),
+                        f"{bn}(5D`{amt5_yi:.2f}億`/20D`{amt20_yi:.2f}億`/痛點`{pain20:.2f}x`{no_str})"
+                    ))
+
+            w5_px = (w5_num / w5_den) if w5_den > 0 else None
+            w20_px = (w20_num / w20_den) if w20_den > 0 else None
+            if w5_px or w20_px:
+                w5_s = f"{w5_px:.2f}" if w5_px else "-"
+                w20_s = f"{w20_px:.2f}" if w20_px else "-"
+                parts.append(f"Top5資金加權防線(5D/20D) `{w5_s} / {w20_s}`")
+            if broker_tags:
+                broker_tags.sort(key=lambda x: x[0], reverse=True)
+                parts.append("重倉痛點：" + " ； ".join(x[1] for x in broker_tags[:3]))
+
+    return "｜".join(parts)
+
+
+def evaluate_etf_rebalance_signal(
+    stk_row: pd.Series,
+    df_tofu: pd.DataFrame,
+    inst_history: dict[str, dict[str, list[int]]] | None,
+    code: str,
+) -> str:
+    """
+    偵測「被動型 ETF 換股機械買盤」與「投信縮量收尾 / 轉賣斷崖（防神達翻版）」。
+    """
+    # 讀取 1D 最大單一分點與佔比
+    top1_broker, top1_share = "", 0.0
+    if not df_tofu.empty and "stock_code" in df_tofu.columns:
+        sub_t = df_tofu[(df_tofu["stock_code"] == code) & (df_tofu["統計期程"].astype(str).str.strip() == "1日")]
+        if not sub_t.empty:
+            top1_broker = get_clean(sub_t.iloc[0], "最大主力分點", "")
+            top1_share = to_float(sub_t.iloc[0].get("成交比重(%)"), 0.0)
+
+    is_hq_dom = (top1_broker in ETF_EXEC_HQ_BROKERS) and (top1_share >= 25.0)
+
+    rec = inst_history.get(code) if inst_history else None
+    t_hist = rec["trust"] if rec else [int(round(to_float(stk_row.get("B1_投信買賣超張數"), 0.0)))]
+    f_hist = rec["foreign"] if rec else [int(round(to_float(stk_row.get("B1_外資買賣超張數"), 0.0)))]
+
+    today_t = t_hist[-1]
+    prev3 = t_hist[-4:-1] if len(t_hist) >= 4 else t_hist[:-1]
+    prev3_avg = (sum(prev3) / len(prev3)) if prev3 else 0.0
+
+    # 若歷史不足 2 天，退化為單日 ETF 特徵偵測
+    if len(t_hist) < 2:
+        if today_t >= ETF_TRUST_MIN_LOTS and (f_hist[-1] < 0 or is_hq_dom):
+            extra = f"｜單點 `{top1_broker} {top1_share:.1f}%`" if is_hq_dom else ""
+            return f"`🏦 疑ETF換股單日特徵(歷史不足)`｜今投信 `{today_t:+,d}張`{extra}"
+        return ""
+
+    heavy_days = sum(1 for x in t_hist if x >= ETF_TRUST_MIN_LOTS)
+    foreign_sell_days = sum(1 for x in f_hist if x < 0)
+    is_etf_pattern = (
+        (heavy_days >= 3 and (foreign_sell_days >= 3 or is_hq_dom))
+        or (prev3_avg >= ETF_TRUST_MIN_LOTS and (foreign_sell_days >= 3 or is_hq_dom))
+    )
+
+    hist_str = "➔".join(f"{x:+d}" for x in t_hist)
+    warn_line = int(round(prev3_avg * ETF_TAIL_DROP_RATIO)) if prev3_avg > 0 else 0
+
+    if not is_etf_pattern:
+        if prev3_avg >= ETF_TRUST_MIN_LOTS and today_t <= -500:
+            return f"`⚠️ 投信由連買急轉賣`｜近{len(t_hist)}日投信 `[{hist_str}]`（前3日均 `+{prev3_avg:,.0f}張` ➔ 今 `{today_t:+,d}張`）"
+        return ""
+
+    # ======================== 上文（保留不動） ========================
+    if prev3_avg >= 500 and today_t <= 0:
+        status = "🚨 ETF換股收尾斷崖(投信轉賣，防神達翻版)"
+    elif prev3_avg >= 500 and today_t < prev3_avg * ETF_TAIL_DROP_RATIO:
+        status = f"⚠️ ETF換股縮量收尾(今+{today_t:,d} < 前3日均75%線 {warn_line:,d}張，防買盤真空)"
+    else:
+        # ======================== 替換區塊開始 ========================
+        pos_recent = [x for x in t_hist[-3:] if x > 0]
+        next_warn = int(round((sum(pos_recent) / len(pos_recent)) * ETF_TAIL_DROP_RATIO)) if pos_recent else 0
+        # ======================== 替換區塊結束 ========================
+        # ======================== 下文（保留不動） ========================
+        status = f"🏦 ETF換股盤(買盤延續｜下日收尾警戒線 < {next_warn:,d}張)"
+
+    extra = f"｜單點 `{top1_broker} {top1_share:.1f}%`" if is_hq_dom else ""
+    return f"`{status}`｜近{len(t_hist)}日投信 `[{hist_str}]`{extra}"
+
+
+def compute_python_risk_plan(
+    stk_row: pd.Series,
+    df_tofu: pd.DataFrame,
+    df_mom: pd.DataFrame,
+    code: str,
+    s_cushion: str = "",
+) -> str:
+    """
+    Python 預先計算：動態防守線、0.983 合法檔位斷路價、+3% 拒追紅線、防倒掛 TP1/TP2，
+    消除 LLM 心算與取整誤差，並精準區分 60MA 季線與 60D 主力均價。
+    """
+    close_px = to_float(stk_row.get("成交"))
+    ma5 = to_float(stk_row.get("5日均價"))
+    ma20 = to_float(stk_row.get("20日均價"))
+    ma60 = to_float(stk_row.get("60日均價"))
+    warmup = get_clean(stk_row, "B0_量能升溫狀態", "")
+
+    if not close_px or close_px <= 0 or not ma5 or not ma20:
+        return ""
+
+    # 面額變更 / 分割未還原均線防呆
+    if (close_px / ma5 < 0.60) or (close_px / ma5 > 1.60):
+        return "`⚠️ 疑除權/面額分割均線未還原`（收盤與5MA落差過大，停用自動價位計算）"
+
+    # 從吃豆腐檔取得 20D / 60D 主力均價
+    cost_20d = cost_60d = None
+    if not df_tofu.empty and "stock_code" in df_tofu.columns:
+        sub_t = df_tofu[df_tofu["stock_code"] == code]
+        for _, tr in sub_t.iterrows():
+            p_lbl = get_clean(tr, "統計期程", "")
+            if p_lbl == "20日":
+                cost_20d = to_float(tr.get("主力成本"))
+            elif p_lbl == "60日":
+                cost_60d = to_float(tr.get("主力成本"))
+
+    daytrade_pct = get_daytrade_pct(df_mom, code)
+    has_fit = "短長成本貼合" in s_cushion
+    has_thick = ("厚利底倉" in s_cushion) or ("重倉獲利拉開" in s_cushion)
+
+    bias20 = (close_px - ma20) / ma20 * 100.0
+    no_chase = floor_tw_tick(close_px * 1.03)
+
+    # 1. 動態核心防守線（正乖離 ≥ +12% 升檔 5MA；已破線改退守低於現價之底倉）
+    if bias20 < DYNAMIC_BIAS20_TRIGGER:
+        orig_name, orig_base = "20MA", ma20
+    else:
+        orig_name, orig_base = "5MA", ma5
+
+    broken_orig = close_px < orig_base
+    if not broken_orig:
+        def_name, def_base = orig_name, orig_base
+        def_note = f"{orig_name} `{orig_base:.2f}`"
+    else:
+        fallbacks = []
+        if cost_20d and 0 < cost_20d < close_px:
+            fallbacks.append(("20D成本", cost_20d))
+        if ma20 and 0 < ma20 < close_px:
+            fallbacks.append(("20MA", ma20))
+        if cost_60d and 0 < cost_60d < close_px:
+            fallbacks.append(("60D成本", cost_60d))
+        if ma60 and 0 < ma60 < close_px:
+            fallbacks.append(("60MA季線", ma60))
+
+        if fallbacks:
+            def_name, def_base = max(fallbacks, key=lambda x: x[1])
+            def_note = f"原{orig_name} `{orig_base:.2f}` 已破 ➔ 退守{def_name} `{def_base:.2f}`"
+        else:
+            def_name, def_base = "現價-5%緊急底線", close_px * 0.95
+            def_note = f"原{orig_name} `{orig_base:.2f}` 與底倉全破 ➔ 緊急底線 `{def_base:.2f}`"
+
+    cb_raw = def_base * CIRCUIT_BREAKER_MULT
+    cb_px = floor_tw_tick(cb_raw)
+
+    wide_str = ""
+    if (not broken_orig) and (bias20 >= DYNAMIC_BIAS20_TRIGGER) and has_fit and (daytrade_pct is not None and daytrade_pct < 25.0):
+        cb_20 = floor_tw_tick(ma20 * CIRCUIT_BREAKER_MULT)
+        wide_str = f" (可併列20MA `{ma20:.2f}`/斷路`{fmt_px(cb_20)}`)"
+
+    # 2. 雙段停利 TP1 / TP2（精準區分 60MA季線 vs 60D主力均價 ＋ 硬性防倒掛 收盤 ≤ TP1 < TP2）
+    p_5m_10 = floor_tw_tick(ma5 * 1.10)
+    p_5m_12 = floor_tw_tick(ma5 * 1.12)
+    p_60d_25 = floor_tw_tick(cost_60d * 1.25) if (cost_60d and cost_60d > 0) else None
+    p_60d_35 = floor_tw_tick(cost_60d * 1.35) if (cost_60d and cost_60d > 0) else None
+    p_60d_40 = floor_tw_tick(cost_60d * 1.40) if (cost_60d and cost_60d > 0) else None
+    p_20m_35 = floor_tw_tick(ma20 * 1.35)
+
+    overheated = (
+        (close_px > ma5 * 1.12 or (cost_60d and cost_60d > 0 and close_px > cost_60d * 1.35))
+        and (has_thick or "放量過熱" in warmup)
+    )
+
+    overhead_res = []
+    if ma60 and ma60 > close_px * 1.015:
+        r_px = floor_tw_tick(ma60)
+        overhead_res.append((r_px, f"60MA季線反壓下緣 `{fmt_px(r_px)}`"))
+    # ======================== 上文（保留不動） ========================
+    if cost_60d and cost_60d > close_px * 1.015:
+        r_px = floor_tw_tick(cost_60d)
+        overhead_res.append((r_px, f"60D主力套牢下緣 `{fmt_px(r_px)}`"))
+
+    # ======================== 替換區塊開始 ========================
+    min_tp1_px = close_px * 1.015  # 至少保留 1.5% 以上獲利空間，避免 TP1 貼齊收盤價
+    tp1_cands = []
+    if overhead_res:
+        res_px, res_lbl = min(overhead_res, key=lambda x: x[0])
+        tp1_cands.append((res_px, res_px, res_lbl, False))
+    if p_5m_10 >= min_tp1_px:
+        tp1_cands.append((p_5m_10, p_5m_12, f"`{fmt_px(p_5m_10)}～{fmt_px(p_5m_12)}`(5MA×1.10~1.12)", False))
+    elif p_5m_12 >= min_tp1_px:
+        tp1_cands.append((p_5m_12, p_5m_12, f"`{fmt_px(p_5m_12)}`(5MA×1.12)", False))
+    if p_60d_25 and p_60d_25 >= min_tp1_px:
+        tp1_cands.append((p_60d_25, p_60d_25, f"`{fmt_px(p_60d_25)}`(60D×1.25)", False))
+    # 防倒掛特例：60D×1.35~1.40 介於現價與 5MA×1.10 之間時，較低者當 TP1、較高者當 TP2
+    if p_60d_35 and p_60d_40 and p_60d_35 >= min_tp1_px and p_60d_40 < p_5m_10:
+        tp1_cands.append((p_60d_35, p_60d_40, f"`{fmt_px(p_60d_35)}～{fmt_px(p_60d_40)}`(60D×1.35~1.40防倒掛)", True))
+
+    if tp1_cands:
+        tp1_lo, tp1_hi, tp1_lbl, swapped_anti_inv = min(tp1_cands, key=lambda x: x[0])
+    else:
+        fb = [x for x in (p_60d_35, p_20m_35, floor_tw_tick(close_px * 1.08)) if x and x >= min_tp1_px]
+        tp1_lo = tp1_hi = min(fb) if fb else floor_tw_tick(close_px * 1.08)
+        tp1_lbl, swapped_anti_inv = f"`{fmt_px(tp1_lo)}`", False
+    # ======================== 替換區塊結束 ========================
+
+    # ======================== 下文（保留不動） ========================
+    if overheated:
+        tp1_lbl = f"⚡已達TP1先鎖50%(次壓{tp1_lbl})"
+
+    # TP2 嚴格大於 TP1 上緣（保證 收盤 ≤ TP1 < TP2）
+    tp2_pool = [p_20m_35, p_60d_35, p_60d_40]
+    if swapped_anti_inv:
+        tp2_pool.extend([p_5m_10, p_5m_12])
+    tp2_pts = [p for p in tp2_pool if p and p > tp1_hi]
+    if not tp2_pts:
+        tp2_pts = [p for p in (p_5m_10, p_5m_12, floor_tw_tick(tp1_hi * 1.10)) if p and p > tp1_hi]
+    tp2_lo, tp2_hi = min(tp2_pts), max(tp2_pts)
+    tp2_up_str = f"`{fmt_px(tp2_lo)}～{fmt_px(tp2_hi)}`" if tp2_hi > tp2_lo else f"`{fmt_px(tp2_lo)}`"
+
+    return (
+        f"20MA乖離 `{bias20:+.2f}%`｜+3%拒追 `{fmt_px(no_chase)}`｜"
+        f"防守 {def_note}{wide_str}｜"
+        f"0.983斷路 `{def_base:.2f}×0.983={cb_raw:.2f}➔{fmt_px(cb_px)}`｜"
+        f"TP1 {tp1_lbl}｜TP2 ①往上{tp2_up_str} ②破{def_name}全出(出半後保本)"
+    )
+# ======================== [v2.3 第一階段] 核心模組結束 ========================
 def fmt_trends_latest5(df_trends: pd.DataFrame, code: str) -> str:
     if df_trends.empty or "stock_code" not in df_trends.columns:
         return ""
@@ -882,7 +1342,8 @@ def fmt_trends_latest5(df_trends: pd.DataFrame, code: str) -> str:
 def build_stock_battle_cards(
     df_selected: pd.DataFrame,
     micro_dfs: dict[str, pd.DataFrame],
-    out_path: Path
+    out_path: Path,
+    inst_history: dict[str, dict[str, list[int]]] | None = None,
 ):
     lines = [
         f"# 🎯 {ISO_DATE or TRADE_DATE} 精銳候選與自選持股：全維度籌碼戰情卡",
@@ -1012,6 +1473,25 @@ def build_stock_battle_cards(
         if s_cushion:
             lines.append(f"- **底倉厚利與洗盤檢核**：{s_cushion}")
         # ======================== 新增區塊結束 ========================
+        # ======================== [v2.3 第一階段] 戰情卡掛載開始 ========================
+        s_cap = evaluate_capital_commitment(
+            r, micro_dfs["動能集中度"], micro_dfs["Top15分點"], code, max_brokers=5
+        )
+        if s_cap:
+            lines.append(f"- **斥資金額與痛點檢核**：{s_cap}")
+
+        s_etf = evaluate_etf_rebalance_signal(
+            r, micro_dfs["吃豆腐乖離"], inst_history, code
+        )
+        if s_etf:
+            lines.append(f"- **ETF換股與收尾偵測**：{s_etf}")
+
+        s_risk = compute_python_risk_plan(
+            r, micro_dfs["吃豆腐乖離"], micro_dfs["動能集中度"], code, s_cushion=s_cushion
+        )
+        if s_risk:
+            lines.append(f"- **Python預算風控(免心算)**：{s_risk}")
+        # ======================== [v2.3 第一階段] 戰情卡掛載結束 ========================
         s_trend = fmt_trends_latest5(micro_dfs["趨勢斜率"], code)
         if s_trend:
             lines.append(f"- **近5日籌碼軌跡**：{s_trend}")
@@ -1075,9 +1555,9 @@ def main():
     print("\n⚙️ 開始封裝輸出：")
     build_etf_macro_dashboard(df_etf, B00_FILE, OUT_DIR / f"{TRADE_DATE}_01_大盤期權與ETF資金風向.md")
 
+    inst_history = load_recent_inst_history(MASTER_DIR, OUT_DIR, TRADE_DATE, df_today_stk=df_stk, lookback=ETF_HIST_LOOKBACK)
     df_selected = score_and_select_stocks(df_stk, micro_dfs["動能集中度"], micro_dfs["吃豆腐乖離"])
-    build_stock_battle_cards(df_selected, micro_dfs, OUT_DIR / f"{TRADE_DATE}_02_精銳候選與持股_全維度戰情卡.md")
-
+    build_stock_battle_cards(df_selected, micro_dfs, OUT_DIR / f"{TRADE_DATE}_02_精銳候選與持股_全維度戰情卡.md", inst_history=inst_history)
     build_slim_market_table(df_stk, OUT_DIR / f"{TRADE_DATE}_03_全市場個股精簡檢索表.txt")
 
 
