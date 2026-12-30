@@ -56,13 +56,20 @@ ETF_EXEC_HQ_BROKERS    = {      # 常見被動型 ETF 執行總公司分點（�
     "元大", "凱基", "群益", "統一", "國泰綜合", "富邦",
     "永豐金", "華南永昌", "中國信託", "兆豐", "大和國泰", "第一金證", "第一金證券"
 }
-
+# ================================================
 # 3. Python 預算動態防守與斷路參數
 DYNAMIC_BIAS20_TRIGGER = 12.0   # 20MA 正乖離 ≥ 12% 強制升檔守 5MA
 CIRCUIT_BREAKER_MULT   = 0.983  # 盤中 50% 緊急斷路乘數
 # ======================== [v2.3 第一階段] 新增參數結束 ========================
 
+# ======================== [v2.4 第二階段] 影子快照參數開始 ========================
+SHADOW_LOG_FILE       = OUT_DIR / "shadow_log.parquet"
+SHADOW_MIN_PAIN_RATIO = 0.85   # 影子名單最低分點痛點倍數門檻
+SHADOW_MAX_DAYTRADE   = 25.0   # 影子名單隔日沖上限 (%)
+SHADOW_MAX_BIAS20     = 20.0   # 影子名單 20MA 正乖離上限 (%)
+# ======================== [v2.4 第二階段] 影子快照參數結束 ========================
 
+# ================================================
 # 指標基準 ETF（固定列進資金風向儀表板細部清單）
 # ======================== 上文（保留不動） ========================
 BENCHMARK_ETFS = [
@@ -1498,10 +1505,193 @@ def build_stock_battle_cards(
 
         lines.append("")
 
+# ======================== 上文（保留不動） ========================
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"[完成] {out_path.name}（共輸出 {len(df_selected)} 張高密度戰情卡）")
 
 
+# ======================== [v2.4 第二階段] 每日快照函式開始 ========================
+def append_shadow_snapshot(
+    df_selected: pd.DataFrame,
+    micro_dfs: dict[str, pd.DataFrame],
+    inst_history: dict[str, dict[str, list[int]]] | None,
+    trade_date: str,
+    log_path: Path = SHADOW_LOG_FILE,
+) -> pd.DataFrame:
+    """
+    每日盤後自動寫入影子名單與對照組快照至 shadow_log.parquet。
+    直接復用第一階段檢核函式確保口徑 100% 一致；同日重跑自動覆蓋舊紀錄。
+    """
+    if not trade_date or not trade_date.isdigit():
+        print("⚠️ [影子快照] 無法辨識交易日，跳過寫入")
+        return pd.DataFrame()
+
+    df_mom = micro_dfs.get("動能集中度", pd.DataFrame())
+    df_tofu = micro_dfs.get("吃豆腐乖離", pd.DataFrame())
+    df_top15 = micro_dfs.get("Top15分點", pd.DataFrame())
+    df_trends = micro_dfs.get("趨勢斜率", pd.DataFrame())
+
+    records = []
+    for _, r in df_selected.iterrows():
+        code = str(r["stock_code"]).strip()
+        name = get_clean(r, "stock_name", "")
+        close_px = to_float(r.get("成交"), 0.0)
+        chg_pct = to_float(r.get("漲跌幅"), 0.0)
+        ma5 = to_float(r.get("5日均價"))
+        ma20 = to_float(r.get("20日均價"))
+        bias20 = ((close_px - ma20) / ma20 * 100.0) if (close_px and ma20 and ma20 > 0) else None
+        above_5ma = bool(close_px and ma5 and close_px >= ma5)
+
+        c1 = c5 = diff = dt_pct = None
+        net1_yi = net5_yi = 0.0
+        has_jump = False
+        if not df_mom.empty and "stock_code" in df_mom.columns:
+            sm = df_mom[df_mom["stock_code"] == code]
+            if not sm.empty:
+                mr = sm.iloc[0]
+                c1 = to_float(mr.get("1d_conc"))
+                c5 = to_float(mr.get("5d_conc"))
+                diff = to_float(mr.get("買賣家數差"))
+                dt_pct = to_float(mr.get("隔日沖污染度(%)"))
+                has_jump = "大戶跳車" in get_clean(mr, "最新動態", "")
+                n1 = to_float(mr.get("net_buy"), 0.0)
+                n5 = to_float(mr.get("5d_net"), 0.0)
+                if close_px > 0:
+                    net1_yi = round(n1 * close_px / 100_000.0, 4)
+                    net5_yi = round(n5 * close_px / 100_000.0, 4)
+
+        # 直接復用第一階段五大檢核函式
+        s_handoff = evaluate_old_broker_handoff(r, df_mom, df_top15, code, max_brokers=5)
+        s_cushion = evaluate_broker_cost_cushion(r, df_top15, code, max_brokers=5)
+        s_cap = evaluate_capital_commitment(r, df_mom, df_top15, code, max_brokers=5)
+        s_etf = evaluate_etf_rebalance_signal(r, df_tofu, inst_history, code)
+        s_risk = compute_python_risk_plan(r, df_tofu, df_mom, code, s_cushion=s_cushion)
+
+        has_old_dump = bool(s_handoff)
+        has_good_swap = "主力良性換手" in s_handoff
+        pledge_pct = to_float(r.get("B7_最新質押比(%)"), 0.0)
+        has_dir_drop = "大減" in get_clean(r, "B7_董監持股動態", "")
+        has_fin_trap = get_clean(r, "B4_套牢_融資大增", "") == "✔️"
+
+        has_double_break = False
+        if not df_tofu.empty and "stock_code" in df_tofu.columns:
+            st_sub = df_tofu[df_tofu["stock_code"] == code]
+            if not st_sub.empty and "雙層底倉診斷" in st_sub.columns:
+                has_double_break = any("雙層破線" in str(x) for x in st_sub["雙層底倉診斷"].fillna(""))
+
+        has_neg_1d_3d = False
+        if not df_trends.empty and "stock_code" in df_trends.columns:
+            tr_sub = df_trends[df_trends["stock_code"] == code].copy()
+            date_col = next((c for c in ["trade_date", "date", "日期", "資料日期", "Date"] if c in tr_sub.columns), None)
+            if date_col:
+                tr_sub = tr_sub.sort_values(date_col)
+            last3 = [to_float(x) for x in tr_sub.tail(3).get("concentration_%", [])]
+            has_neg_1d_3d = any(v is not None and v < 0 for v in last3)
+
+        pains = [float(x) for x in re.findall(r"痛點`([\d.]+)x`", s_cap)]
+        max_pain = max(pains) if pains else 0.0
+        m_cb = re.search(r"0\.983斷路 `[^➔]+➔([\d,.]+)`", s_risk)
+        cb_px = float(m_cb.group(1).replace(",", "")) if m_cb else None
+
+        if "收尾斷崖" in s_etf:
+            etf_state = "ETF斷崖"
+        elif "縮量收尾" in s_etf:
+            etf_state = "ETF收尾"
+        elif "由連買急轉賣" in s_etf:
+            etf_state = "投信轉賣"
+        elif "買盤延續" in s_etf:
+            etf_state = "ETF延續"
+        else:
+            etf_state = "非ETF盤"
+
+        # 三層分組：HARD_REJECT（硬排雷）/ FIREWALL_BLOCK（防火牆擋掉）/ SHADOW_PASS（影子通過）
+        hard_reasons = []
+        if dt_pct is not None and dt_pct > 50.0:
+            hard_reasons.append("隔日沖>50%")
+        if has_jump:
+            hard_reasons.append("大戶跳車")
+        if has_old_dump and not has_good_swap:
+            hard_reasons.append("老主力倒貨")
+        if pledge_pct >= 50.0:
+            hard_reasons.append("高質押")
+        if has_dir_drop:
+            hard_reasons.append("董監大減")
+        if has_double_break:
+            hard_reasons.append("雙層破線")
+
+        fw_reasons = []
+        if not above_5ma:
+            fw_reasons.append("破5MA")
+        if has_neg_1d_3d:
+            fw_reasons.append("近3日1D轉負")
+        if diff is not None and diff >= 0:
+            fw_reasons.append("家數差>=0")
+        if dt_pct is not None and dt_pct > SHADOW_MAX_DAYTRADE:
+            fw_reasons.append(f"隔日沖>{SHADOW_MAX_DAYTRADE:.0f}%")
+        if has_fin_trap:
+            fw_reasons.append("融資套牢")
+        if bias20 is not None and bias20 > SHADOW_MAX_BIAS20:
+            fw_reasons.append(f"高乖離>{SHADOW_MAX_BIAS20:.0f}%")
+        if "低金量假集中" in s_cap or "真金達標" not in s_cap:
+            fw_reasons.append("未達真金門檻")
+        if max_pain < SHADOW_MIN_PAIN_RATIO:
+            fw_reasons.append(f"痛點<{SHADOW_MIN_PAIN_RATIO}x")
+        if etf_state in ("ETF收尾", "ETF斷崖", "投信轉賣"):
+            fw_reasons.append(etf_state)
+
+        if hard_reasons:
+            group = "HARD_REJECT"
+        elif fw_reasons:
+            group = "FIREWALL_BLOCK"
+        else:
+            group = "SHADOW_PASS"
+
+        records.append({
+            "trade_date": trade_date,
+            "stock_code": code,
+            "stock_name": name,
+            "is_watchlist": code in WATCHLIST,
+            "group": group,
+            "score": round(float(r.get("_score", 0.0)), 1),
+            "entry_close": close_px,
+            "entry_chg_pct": chg_pct,
+            "bias20_pct": round(bias20, 2) if bias20 is not None else None,
+            "above_5ma": above_5ma,
+            "daytrade_pct": dt_pct,
+            "conc_1d": c1,
+            "conc_5d": c5,
+            "broker_diff": diff,
+            "net_cap_1d_yi": net1_yi,
+            "net_cap_5d_yi": net5_yi,
+            "max_pain_ratio": max_pain,
+            "has_cost_fit": "短長成本貼合" in s_cushion,
+            "has_thick_base": ("厚利底倉" in s_cushion) or ("重倉獲利拉開" in s_cushion),
+            "has_good_swap": has_good_swap,
+            "etf_state": etf_state,
+            "cb_price": cb_px,
+            "hard_reasons": "、".join(hard_reasons),
+            "fw_reasons": "、".join(fw_reasons),
+        })
+
+    df_today = pd.DataFrame(records)
+    if log_path.exists():
+        df_old = pd.read_parquet(log_path)
+        df_old = df_old[df_old["trade_date"].astype(str) != str(trade_date)]
+        df_all = pd.concat([df_old, df_today], ignore_index=True)
+    else:
+        df_all = df_today
+
+    df_all = df_all.sort_values(["trade_date", "group", "score"], ascending=[True, True, False]).reset_index(drop=True)
+    df_all.to_parquet(log_path, index=False)
+
+    pass_cnt = int((df_today["group"] == "SHADOW_PASS").sum())
+    block_cnt = int((df_today["group"] == "FIREWALL_BLOCK").sum())
+    rej_cnt = int((df_today["group"] == "HARD_REJECT").sum())
+    print(f"[完成] {log_path.name}（本日寫入 {len(df_today)} 檔｜SHADOW_PASS:{pass_cnt} / FIREWALL_BLOCK:{block_cnt} / HARD_REJECT:{rej_cnt}｜累計 {len(df_all)} 筆）")
+    return df_today
+# ======================== [v2.4 第二階段] 每日快照函式結束 ========================
+
+# ======================== 下文（保留不動） ========================
 # ==========================================
 # 5. 模組 C：全市場個股精簡檢索表 (.txt)
 # ======================== 替換區塊開始 ========================
@@ -1555,11 +1745,14 @@ def main():
     print("\n⚙️ 開始封裝輸出：")
     build_etf_macro_dashboard(df_etf, B00_FILE, OUT_DIR / f"{TRADE_DATE}_01_大盤期權與ETF資金風向.md")
 
+    # ======================== 上文（保留不動） ========================
     inst_history = load_recent_inst_history(MASTER_DIR, OUT_DIR, TRADE_DATE, df_today_stk=df_stk, lookback=ETF_HIST_LOOKBACK)
     df_selected = score_and_select_stocks(df_stk, micro_dfs["動能集中度"], micro_dfs["吃豆腐乖離"])
     build_stock_battle_cards(df_selected, micro_dfs, OUT_DIR / f"{TRADE_DATE}_02_精銳候選與持股_全維度戰情卡.md", inst_history=inst_history)
     build_slim_market_table(df_stk, OUT_DIR / f"{TRADE_DATE}_03_全市場個股精簡檢索表.txt")
-
+    # ======================== [v2.4 第二階段] 新增呼叫開始 ========================
+    append_shadow_snapshot(df_selected, micro_dfs, inst_history, TRADE_DATE, log_path=SHADOW_LOG_FILE)
+    # ======================== [v2.4 第二階段] 新增呼叫結束 ========================
 
 if __name__ == "__main__":
     try:
