@@ -115,9 +115,14 @@ def main():
     df["stock_code"] = df["stock_code"].astype(str)
     print(f"✓ 讀取 {LOG_FILE.name}：共 {len(df)} 筆（涵蓋 {df['trade_date'].nunique()} 個交易日）")
 
+    # ======================== 上文（保留不動） ========================
     dates, price_map = load_price_matrix(MASTER_DIR, OUT_DIR)
+# ======================== 替換區塊開始 ========================
+    if not dates:
+        raise FileNotFoundError(f"在 {MASTER_DIR} 與 {OUT_DIR} 找不到任何歷史價格檔")
     date_idx = {d: i for i, d in enumerate(dates)}
     print(f"✓ 載入歷史價格矩陣：共 {len(dates)} 個交易日（{dates[0]} ~ {dates[-1]}）")
+# ======================== 替換區塊結束 ========================
 
     ret1_list, ret3_list, ret5_list, mdd5_list, hit_cb_list = [], [], [], [], []
     for _, r in df.iterrows():
@@ -142,10 +147,14 @@ def main():
             if p5:
                 r5 = round((p5 - entry) / entry * 100.0, 2)
 
+# ======================== 上文（保留不動） ========================
             future_px = [p for p in (get_px(k) for k in range(1, 6)) if p is not None]
             if future_px:
                 min_px = min(future_px)
-                mdd5 = round((min_px - entry) / entry * 100.0, 2)
+# ======================== 替換區塊開始 ========================
+                mdd5 = round(min(0.0, (min_px - entry) / entry * 100.0), 2)
+# ======================== 替換區塊結束 ========================
+# ======================== 下文（保留不動） ========================
                 if cb_px and cb_px > 0:
                     hit_cb = bool(min_px <= cb_px)
 
@@ -162,13 +171,17 @@ def main():
     df["hit_cb_5d"] = hit_cb_list
 
     # 僅統計非自選候選股（避免固定追蹤的自選股干擾選股模型統計）
+# ======================== 上文（保留不動） ========================
     df_eval = df[~df["is_watchlist"]].copy()
+# ======================== 替換區塊開始 ========================
     df_eval["pain_bucket"] = pd.cut(
         df_eval["max_pain_ratio"].fillna(0),
-        bins=[-0.01, 0.35, 0.85, 1.5, 999],
-        labels=["1_<0.35x(低痛點)", "2_0.35~0.85x(中)", "3_0.85~1.5x(重倉)", "4_>=1.5x(極重倉)"]
+        bins=[-0.01, 0.35, 0.85, 1.5, float("inf")],
+        labels=["1_<0.35x(低痛點)", "2_0.35~0.85x(中)", "3_0.85~1.5x(重倉)", "4_>=1.5x(極重倉)"],
+        right=False,
     ).astype(str)
-
+# ======================== 替換區塊結束 ========================
+# ======================== 下文（保留不動） ========================
     summarize_group(df_eval, "group", "1. 核心驗證：影子通過組 vs 防火牆擋掉組 vs 硬排雷組")
     summarize_group(df_eval, "pain_bucket", "2. 痛點倍數因子歸因（驗證主力死守意願）")
     summarize_group(df_eval, "etf_state", "3. ETF 換股階段歸因（延續 vs 收尾 vs 斷崖）")
