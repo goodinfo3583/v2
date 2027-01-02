@@ -566,12 +566,73 @@ def process_b0_features(DATA_DIR, OUTPUT_DIR):
         default="-"
     )
     # ======================== 替換區塊結束 ========================
-
+    # ======================== 替換區塊開始（覆蓋原本 lite_history 那 5 行） ========================
+    # 🌟 同步產出前端專用 B0 全家桶（B0_lite_history / B0_歷史盤面變化 / B0_latest_calculated）
     lite_history = combined_df[['stock_code', 'trade_date', '漲跌幅']].copy()
     lite_history = lite_history.rename(columns={'stock_code': '統一代號', 'trade_date': '標準日期'})
+    lite_history['標準日期'] = lite_history['標準日期'].astype(str).str.strip()
+    lite_history = lite_history[lite_history['標準日期'].str.fullmatch(r'20\d{6}')]
+    lite_history = lite_history.drop_duplicates(subset=['統一代號', '標準日期'], keep='last')
     lite_history.to_parquet(os.path.join(OUTPUT_DIR, "B0_lite_history.parquet"), index=False)
     lite_history.to_csv(os.path.join(OUTPUT_DIR, "B0_lite_history.csv"), index=False, encoding='utf-8-sig')
-    print(" └─ 🏆 已同步產出前端專用的 B0_lite_history 檔案")
+
+    # 1. 產出 B0_歷史盤面變化 (由完整歷史重算，保留近 60 個交易日)
+    breadth_df = lite_history.assign(
+        漲家數=lite_history['漲跌幅'] > 0,
+        跌家數=lite_history['漲跌幅'] < 0,
+        平盤數=lite_history['漲跌幅'] == 0,
+        漲停數=lite_history['漲跌幅'] >= 9.5,
+        跌停數=lite_history['漲跌幅'] <= -9.5
+    ).groupby('標準日期')[['漲家數', '跌家數', '平盤數', '漲停數', '跌停數']].sum().reset_index()
+    breadth_df = breadth_df.sort_values('標準日期', ascending=False).head(60).reset_index(drop=True)
+    breadth_df.to_parquet(os.path.join(OUTPUT_DIR, "B0_歷史盤面變化.parquet"), index=False)
+    breadth_df.to_csv(os.path.join(OUTPUT_DIR, "B0_歷史盤面變化.csv"), index=False, encoding='utf-8-sig')
+
+    # 2. 產出前端相容版 B0_latest_calculated.parquet（完全保留原欄位名稱與百萬單位）
+    b0_front = df_today.copy()
+    b0_front['統一代號'] = b0_front['stock_code']
+    b0_front['標準日期'] = latest_date
+    b0_front['股價日期'] = latest_date
+    b0_front['B0_原始名稱'] = b0_front['stock_name']
+    b0_front['成交張數'] = b0_front['成交張數_num']
+    b0_front['成交額(百萬)'] = b0_front['成交額_num']
+    b0_front['成交金額日變化率'] = b0_front['成交金額日變化率(%)']
+
+    for p in [5, 10, 20, 30, 45]:
+        p_front = combined_df.groupby('stock_code').head(p).groupby('stock_code').agg(
+            **{f'{p}日均量': ('成交張數_num', 'mean'), f'{p}日均額': ('成交額_num', 'mean')}
+        ).reset_index()
+        p_front[f'{p}日均量'] = p_front[f'{p}日均量'].round(0)
+        p_front[f'{p}日均額'] = p_front[f'{p}日均額'].round(2)
+        b0_front = b0_front.drop(columns=[f'{p}日均量', f'{p}日均額'], errors='ignore').merge(p_front, on='stock_code', how='left')
+
+    front_vp_map = {
+        "放量大漲": "🚀 放量大漲 (量價齊升，持續看漲)", "縮量大漲": "🔒 縮量大漲 (鎖倉高控盤，延續上漲)", "平量大漲": "✈️ 平量大漲 (一致看漲無拋壓，加速上漲)",
+        "縮量價升": "📈 價升量縮 (量價背離，下方承接看拉高)", "放量滯漲": "⚠️ 放量滯漲 (拋壓增大，即將見頂反轉)", "平量滯漲": "⏸️ 平量滯漲 (拋壓增大，高位見頂)",
+        "縮量小跌": "📉 縮量小跌 (主力洗盤止跌，擇機進場)", "放量小跌": "🛡️ 放量小跌 (見底信號，越跌越買反轉)", "平量小跌": "🥀 平量價縮 (下跌中繼，弱反彈信號)",
+        "縮量大跌": "☠️ 縮量大跌 (一致看空無承接，加速下跌)", "放量大跌": "🩸 放量大跌 (跟風砸盤，高位出貨持續跌)", "平量大跌": "🕳️ 平量大跌 (一致看空無承接，加速下跌)"
+    }
+    _f_avg5 = b0_front['5日均量'].fillna(0)
+    _f_vol = b0_front['成交張數_num'].fillna(0)
+    _f_pct = b0_front['漲跌幅'].fillna(0)
+    _f_ratio = _f_vol / _f_avg5.replace(0, np.nan)
+    _f_vs = np.select([_f_ratio >= 1.5, _f_ratio <= 0.7], ["放量", "縮量"], default="平量")
+    _f_ps = np.select([_f_pct >= 4.0, _f_pct > 1.5, _f_pct >= -1.5, _f_pct > -4.0], ["大漲", "價升", "滯漲", "小跌"], default="大跌")
+    _f_comb = pd.Series(_f_vs) + pd.Series(_f_ps)
+    b0_front['B0_量價狀態'] = np.where((_f_avg5 == 0) | (_f_vol == 0), "⚪ 無明顯動能", _f_comb.map(front_vp_map).fillna("⚖️ 溫和震盪整理"))
+
+    for _nc in ['排名', '漲跌價', '昨收', '開盤', '最高', '最低', '振幅(%)', '合計買賣超張數', '外資持有(千張)', '外資持股(%)', '外資買賣超張數', '投信買賣超張數', '自營買賣超張數']:
+        if _nc in b0_front.columns:
+            b0_front[_nc] = pd.to_numeric(b0_front[_nc].astype(str).str.replace(r'[,%]', '', regex=True), errors='coerce')
+
+    b0_front_path = os.path.join(OUTPUT_DIR, "B0_latest_calculated.parquet")
+    try:
+        b0_front.to_parquet(b0_front_path, index=False)
+    except Exception:
+        for _oc in b0_front.select_dtypes(include=['object']).columns:
+            b0_front[_oc] = b0_front[_oc].fillna("").astype(str)
+        b0_front.to_parquet(b0_front_path, index=False)
+    print(f" └─ 🏆 已同步產出前端 B0 全家桶（B0_latest_calculated / B0_lite_history / B0_歷史盤面變化 共 {len(breadth_df)} 日）")
 
     base_cols = [
         'stock_code', 'stock_name', 'trade_date', '成交', '漲跌幅', 'PER', 'PBR',
