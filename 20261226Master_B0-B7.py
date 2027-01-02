@@ -1474,7 +1474,7 @@ def process_major_shareholders_for_master(DATA_DIR, target_level):
             if not all([c_code, c_name, c_abs, c_delta]): continue
             
             try:
-                df['stock_code'] = df[c_code].astype(str).str.extract(r'(\d+)', expand=False)
+                df['stock_code'] = df[c_code].astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
                 raw_abs = pd.to_numeric(df[c_abs].astype(str).str.replace('%', '', regex=False), errors='coerce').astype('float32')
                 raw_delta = pd.to_numeric(df[c_delta].astype(str).str.replace('+', '', regex=False).str.replace('%', '', regex=False), errors='coerce').astype('float32')
                 
